@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "last_updated": "2026-06-14",
+  "domains_pass": [
+    "discord.com",
+    "discord.gg",
+    "discord.media",
+    "discordapp.com",
+    "discordapp.net",
+    "discord.co",
+    "discord.status",
+    "discordcdn.com",
+    "discord.dev"
+  ],
+  "notes": "VoIP/WebRTC UDP allowlist for pirate-vpn board (udp_relay_mode=allowlist)."
+}

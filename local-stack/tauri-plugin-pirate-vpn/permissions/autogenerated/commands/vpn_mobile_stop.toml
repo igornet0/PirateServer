@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-vpn-mobile-stop"
+description = "Enables the vpn_mobile_stop command without any pre-configured scope."
+commands.allow = ["vpn_mobile_stop"]
+
+[[permission]]
+identifier = "deny-vpn-mobile-stop"
+description = "Denies the vpn_mobile_stop command without any pre-configured scope."
+commands.deny = ["vpn_mobile_stop"]

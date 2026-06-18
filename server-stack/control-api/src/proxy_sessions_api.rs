@@ -4,13 +4,212 @@ use crate::error::ApiError;
 use crate::proxy_tunnel_redis;
 use crate::{check_api_bearer, project_or_default, ApiState};
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{header, HeaderMap};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
+use deploy_control::IngressReloadOutcome;
+use deploy_db::GrpcProxySessionRow;
 use deploy_proto::deploy::{
     ProxyAccessSchedule, ProxyAccessWindow, ProxyConnectionPolicy,
 };
 use serde::{Deserialize, Serialize};
-use xray_export::{build_xray_client_config, XrayExportOptions};
+use xray_export::{
+    build_share_uri, build_subscription_body, build_xray_client_config, detect_subscription_format,
+    SubscriptionFormat, XrayExportOptions,
+};
+
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
+fn ingress_reload_to_out(o: IngressReloadOutcome) -> IngressReloadStatusOut {
+    IngressReloadStatusOut {
+        ok: o.ok,
+        skipped: o.skipped,
+        message: o.message,
+        ports: o.ports,
+    }
+}
+
+fn log_ingress_reload(out: &IngressReloadOutcome) {
+    if out.ok {
+        if !out.ports.is_empty() {
+            tracing::info!(ports = ?out.ports, "sing-box ingress reloaded");
+        }
+        return;
+    }
+    if out.skipped {
+        tracing::info!(
+            message = out.message.as_deref().unwrap_or(""),
+            "sing-box ingress reload skipped"
+        );
+        return;
+    }
+    tracing::warn!(
+        message = out.message.as_deref().unwrap_or(""),
+        "sing-box ingress reload failed"
+    );
+}
+
+#[derive(Serialize)]
+pub struct IngressReloadStatusOut {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub skipped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+}
+
+fn trim_host_base(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn traffic_grpc_url(state: &ApiState) -> Result<String, ApiError> {
+    let url = state
+        .traffic_public_host
+        .as_deref()
+        .or(state.grpc_public_url.as_deref())
+        .ok_or_else(|| {
+            ApiError::service_unavailable(
+                "set DEPLOY_TRAFFIC_PUBLIC_HOST or DEPLOY_GRPC_PUBLIC_URL for client gRPC endpoint",
+            )
+        })?;
+    if url.trim().is_empty() {
+        return Err(ApiError::service_unavailable(
+            "DEPLOY_TRAFFIC_PUBLIC_HOST / DEPLOY_GRPC_PUBLIC_URL is empty",
+        ));
+    }
+    Ok(url.trim().trim_end_matches('/').to_string())
+}
+
+fn traffic_tls_sni(state: &ApiState, traffic_base: &str) -> String {
+    if let Some(sni) = state
+        .subscription_tls_sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if sni.contains("://") {
+            if let Ok(u) = url::Url::parse(sni) {
+                if let Some(h) = u.host_str() {
+                    return h.to_string();
+                }
+            }
+        }
+        return sni
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or(sni)
+            .split(':')
+            .next()
+            .unwrap_or(sni)
+            .to_string();
+    }
+    if traffic_base.contains("://") {
+        if let Ok(u) = url::Url::parse(traffic_base) {
+            if let Some(h) = u.host_str() {
+                return h.to_string();
+            }
+        }
+    }
+    traffic_base
+        .split('/')
+        .next()
+        .unwrap_or(traffic_base)
+        .split(':')
+        .next()
+        .unwrap_or(traffic_base)
+        .to_string()
+}
+
+fn bootstrap_url_for_row(state: &ApiState, row: &GrpcProxySessionRow) -> Option<String> {
+    let base = trim_host_base(state.bootstrap_public_host.as_deref())?;
+    let id = row.public_id.as_deref()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(format!("{base}/{id}"))
+}
+
+fn catalog_url_for_row(state: &ApiState, row: &GrpcProxySessionRow) -> Option<String> {
+    let base = trim_host_base(
+        state
+            .traffic_public_host
+            .as_deref()
+            .or(state.subscription_public_base.as_deref()),
+    )?;
+    let slug = row.catalog_slug.as_deref()?.trim();
+    let item = row
+        .catalog_item_base
+        .as_deref()
+        .or(row.public_id.as_deref())?
+        .trim();
+    if slug.is_empty() || item.is_empty() {
+        return None;
+    }
+    Some(format!("{base}/catalog/{slug}/{item}"))
+}
+
+fn pirate_board_cmd(bootstrap_url: &str) -> String {
+    format!(
+        "pirate-vpn board --settings ~/pirate-vpn.conf --url {bootstrap_url}"
+    )
+}
+
+/// Pairing gRPC connect URL for VPN auth bundle: catalog path on :443 when available.
+fn pairing_connect_auth(
+    local_auth: Option<&deploy_control::LocalClientConnect>,
+    catalog_url: Option<&str>,
+) -> Option<deploy_control::LocalClientConnect> {
+    let lc = local_auth?;
+    if let Some(cu) = catalog_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(deploy_control::LocalClientConnect {
+            token: lc.token.clone(),
+            url: cu.to_string(),
+            pairing: lc.pairing.clone(),
+        })
+    } else {
+        Some(lc.clone())
+    }
+}
+
+fn auth_vpn_bundle(
+    id: &str,
+    url: &str,
+    session_token: &str,
+    auth: Option<&deploy_control::LocalClientConnect>,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), serde_json::Value::String(id.to_string()));
+    obj.insert("url".into(), serde_json::Value::String(url.to_string()));
+    obj.insert("key".into(), serde_json::Value::String(session_token.to_string()));
+    if let Some(lc) = auth {
+        let mut auth_obj = serde_json::Map::new();
+        if !lc.token.trim().is_empty() {
+            auth_obj.insert("token".into(), serde_json::Value::String(lc.token.clone()));
+        }
+        if !lc.url.trim().is_empty() {
+            auth_obj.insert("url".into(), serde_json::Value::String(lc.url.clone()));
+        }
+        if !lc.pairing.trim().is_empty() {
+            auth_obj.insert("pairing".into(), serde_json::Value::String(lc.pairing.clone()));
+        }
+        if !auth_obj.is_empty() {
+            obj.insert("auth".into(), serde_json::Value::Object(auth_obj));
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn auth_vpn_cmd(bundle: &serde_json::Value) -> String {
+    let compact = serde_json::to_string(bundle).unwrap_or_default();
+    format!("pirate-vpn auth '{compact}'")
+}
 
 #[derive(Deserialize)]
 pub struct ProxySessionsQuery {
@@ -66,6 +265,9 @@ pub struct CreateProxySessionBody {
     pub wire_config: Option<serde_json::Value>,
     #[serde(default)]
     pub ingress: Option<IngressIn>,
+    /// vpn-client / Xray traffic rules; persisted in policy_json.client_settings on server.
+    #[serde(default)]
+    pub client_settings: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +326,9 @@ pub struct ProxySessionRowOut {
     /// Cumulative tunnel opens tracked in Redis since keys exist; `None` if Redis not configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_tunnels_total: Option<u64>,
+    /// Client traffic rules from policy_json (vpn-client bundles / Xray routing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_settings: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -144,17 +349,39 @@ pub struct CreateProxySessionResponse {
     /// Public URL for `GET` JSON (gRPC endpoint + session metadata); needs `DEPLOY_SUBSCRIPTION_PUBLIC_HOST` and `DEPLOY_GRPC_PUBLIC_URL`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pirate_bootstrap_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bootstrap_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_item_base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pirate_board_cmd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_vpn_bundle: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_vpn_cmd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingress_reload: Option<IngressReloadStatusOut>,
 }
 
 #[derive(Serialize)]
 pub struct PatchProxySessionResponse {
     pub status: String,
     pub expires_at_unix_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingress_reload: Option<IngressReloadStatusOut>,
 }
 
 #[derive(Serialize)]
 pub struct RevokeProxySessionResponse {
     pub revoked: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingress_reload: Option<IngressReloadStatusOut>,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +411,8 @@ struct StoredPolicy {
     limit_duration_by_active_time: bool,
     #[serde(default)]
     max_concurrent_devices_per_session: Option<u32>,
+    #[serde(default)]
+    client_settings: Option<serde_json::Value>,
 }
 
 fn traffic_to_json(lim: Option<u64>) -> i64 {
@@ -212,6 +441,7 @@ fn row_to_out(row: deploy_db::GrpcProxySessionRow) -> Result<ProxySessionRowOut,
         never_expires: false,
         limit_duration_by_active_time: false,
         max_concurrent_devices_per_session: None,
+        client_settings: None,
     });
     let expires_display = if p.never_expires || p.max_session_duration_sec.is_none() {
         -1_i64
@@ -270,6 +500,7 @@ fn row_to_out(row: deploy_db::GrpcProxySessionRow) -> Result<ProxySessionRowOut,
         ingress_template_version: row.ingress_template_version,
         proxy_tunnels_online: None,
         proxy_tunnels_total: None,
+        client_settings: p.client_settings,
     })
 }
 
@@ -423,6 +654,8 @@ pub async fn api_proxy_sessions_create(
 ) -> Result<Json<CreateProxySessionResponse>, ApiError> {
     check_api_bearer(&state, &headers)?;
     let project_id = project_or_default(&q.project);
+    let project_id_for_status = project_id.clone();
+    let board_label = body.board_label.clone();
     let policy = policy_in_to_proto(body.policy)?;
     let wire_json = wire_config_to_string(body.wire_config)?;
     let (
@@ -437,10 +670,7 @@ pub async fn api_proxy_sessions_create(
         Some(ref i) => {
             let cfg = serde_json::to_string(&i.config)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
-            let tls = match &i.tls {
-                None => None,
-                Some(t) => Some(serde_json::to_string(t).map_err(|e| ApiError::bad_request(e.to_string()))?),
-            };
+            let tls = ingress_tls_json_for_create(&state, &i.tls)?;
             (
                 Some(i.protocol),
                 Some(i.listen_port),
@@ -451,7 +681,13 @@ pub async fn api_proxy_sessions_create(
             )
         }
     };
-    let r = state
+    let client_settings_json = match &body.client_settings {
+        None => None,
+        Some(v) => Some(
+            serde_json::to_string(v).map_err(|e| ApiError::bad_request(e.to_string()))?,
+        ),
+    };
+    let created = state
         .plane
         .create_proxy_invitation(
             project_id,
@@ -466,8 +702,14 @@ pub async fn api_proxy_sessions_create(
             ing_cfg,
             ing_tls,
             ing_ver,
+            client_settings_json,
         )
         .await?;
+    let r = created.response;
+    let ingress_reload = created.ingress_reload.as_ref().map(|o| {
+        log_ingress_reload(o);
+        ingress_reload_to_out(o.clone())
+    });
     let subscription_url = r.subscription_url.clone().or_else(|| {
         let tok = r.subscription_token.as_ref()?;
         let base = state.subscription_public_base.as_deref()?.trim().trim_end_matches('/');
@@ -486,6 +728,56 @@ pub async fn api_proxy_sessions_create(
         }
         Some(format!("{base}/api/v1/public/pirate-bootstrap/{tok}"))
     });
+    let stub_row = GrpcProxySessionRow {
+        session_id: r.session_id.clone(),
+        client_pubkey_b64: String::new(),
+        board_label: board_label.clone(),
+        token_sha256_hex: String::new(),
+        subscription_token: r.subscription_token.clone(),
+        created_at: chrono::Utc::now(),
+        expires_at: chrono::Utc::now(),
+        policy_json: String::new(),
+        bytes_in: 0,
+        bytes_out: 0,
+        active_ms: 0,
+        last_activity_at: None,
+        first_open_at: None,
+        revoked: false,
+        wire_mode: None,
+        wire_config_json: None,
+        ingress_protocol: None,
+        ingress_listen_port: None,
+        ingress_listen_udp_port: None,
+        ingress_config_json: None,
+        ingress_tls_json: None,
+        ingress_template_version: 1,
+        public_id: r.public_id.clone(),
+        catalog_slug: r.catalog_slug.clone(),
+        catalog_item_base: r.catalog_item_base.clone(),
+    };
+    let bootstrap_url = bootstrap_url_for_row(&state, &stub_row);
+    let catalog_url = catalog_url_for_row(&state, &stub_row);
+    let pirate_board_cmd = bootstrap_url.as_deref().map(pirate_board_cmd);
+    let bundle_id = {
+        let bl = board_label.trim();
+        if bl.is_empty() {
+            r.public_id.as_deref().unwrap_or("").trim()
+        } else {
+            bl
+        }
+    };
+    let local_auth = state
+        .plane
+        .get_status(&project_id_for_status)
+        .await
+        .ok()
+        .and_then(|s| s.local_client);
+    let pairing_auth = pairing_connect_auth(local_auth.as_ref(), catalog_url.as_deref());
+    let auth_vpn_bundle = bootstrap_url
+        .as_ref()
+        .filter(|_| !bundle_id.is_empty())
+        .map(|u| auth_vpn_bundle(bundle_id, u, r.session_token.as_str(), pairing_auth.as_ref()));
+    let auth_vpn_cmd = auth_vpn_bundle.as_ref().map(auth_vpn_cmd);
     Ok(Json(CreateProxySessionResponse {
         session_id: r.session_id,
         session_token: r.session_token,
@@ -494,6 +786,15 @@ pub async fn api_proxy_sessions_create(
         subscription_token: r.subscription_token,
         subscription_url,
         pirate_bootstrap_url,
+        bootstrap_url,
+        catalog_url,
+        public_id: r.public_id,
+        catalog_slug: r.catalog_slug,
+        catalog_item_base: r.catalog_item_base,
+        pirate_board_cmd,
+        auth_vpn_bundle,
+        auth_vpn_cmd,
+        ingress_reload,
     }))
 }
 
@@ -523,10 +824,7 @@ pub async fn api_proxy_sessions_patch(
             Some(ref i) => {
                 let cfg = serde_json::to_string(&i.config)
                     .map_err(|e| ApiError::bad_request(e.to_string()))?;
-                let tls = match &i.tls {
-                    None => None,
-                    Some(t) => Some(serde_json::to_string(t).map_err(|e| ApiError::bad_request(e.to_string()))?),
-                };
+                let tls = ingress_tls_json_for_create(&state, &i.tls)?;
                 (
                     Some(i.protocol),
                     Some(i.listen_port),
@@ -538,7 +836,7 @@ pub async fn api_proxy_sessions_patch(
             }
         }
     };
-    let r = state
+    let updated = state
         .plane
         .update_proxy_invitation(
             project_id,
@@ -554,9 +852,15 @@ pub async fn api_proxy_sessions_patch(
             ing_ver,
         )
         .await?;
+    let r = updated.response;
+    let ingress_reload = updated.ingress_reload.as_ref().map(|o| {
+        log_ingress_reload(o);
+        ingress_reload_to_out(o.clone())
+    });
     Ok(Json(PatchProxySessionResponse {
         status: r.status,
         expires_at_unix_ms: r.expires_at_unix_ms,
+        ingress_reload,
     }))
 }
 
@@ -566,17 +870,24 @@ pub async fn api_proxy_sessions_revoke(
     Path(session_id): Path<String>,
 ) -> Result<Json<RevokeProxySessionResponse>, ApiError> {
     check_api_bearer(&state, &headers)?;
-    let n = state
+    let result = state
         .plane
         .revoke_proxy_invitation(&session_id)
         .await?;
-    Ok(Json(RevokeProxySessionResponse { revoked: n }))
+    if result.revoked == 0 {
+        return Err(ApiError::not_found("session not found"));
+    }
+    let ingress_reload = result.ingress_reload.as_ref().map(|o| {
+        log_ingress_reload(o);
+        ingress_reload_to_out(o.clone())
+    });
+    Ok(Json(RevokeProxySessionResponse {
+        revoked: result.revoked,
+        ingress_reload,
+    }))
 }
 
-fn xray_doc_for_row(
-    state: &ApiState,
-    row: &deploy_db::GrpcProxySessionRow,
-) -> Result<serde_json::Value, ApiError> {
+fn xray_export_opts(state: &ApiState) -> Result<XrayExportOptions, ApiError> {
     let host = state.subscription_server_hostname.as_deref().ok_or_else(|| {
         ApiError::service_unavailable(
             "set DEPLOY_SUBSCRIPTION_PUBLIC_HOST (or CONTROL_API_SUBSCRIPTION_PUBLIC_HOST) to the public hostname used for ingress",
@@ -587,20 +898,81 @@ fn xray_doc_for_row(
             "DEPLOY_SUBSCRIPTION_PUBLIC_HOST is empty",
         ));
     }
-    build_xray_client_config(
-        row,
-        &XrayExportOptions {
-            server_address: host.trim().to_string(),
-            tls_server_name: state.subscription_tls_sni.clone(),
-        },
-    )
-    .map_err(ApiError::bad_request)
+    Ok(XrayExportOptions {
+        server_address: host.trim().to_string(),
+        tls_server_name: state.subscription_tls_sni.clone(),
+    })
+}
+
+fn subscription_url_for_row(state: &ApiState, row: &GrpcProxySessionRow) -> Option<String> {
+    let tok = row.subscription_token.as_ref()?;
+    let base = state.subscription_public_base.as_deref()?.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    Some(format!("{base}/api/v1/public/proxy-subscription/{tok}"))
+}
+
+fn default_ingress_tls_json(state: &ApiState) -> Option<String> {
+    let host = state
+        .subscription_server_hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    serde_json::to_string(&serde_json::json!({
+        "enabled": true,
+        "server_name": host,
+    }))
+    .ok()
+}
+
+fn ingress_tls_json_for_create(state: &ApiState, tls: &Option<serde_json::Value>) -> Result<Option<String>, ApiError> {
+    match tls {
+        None => Ok(default_ingress_tls_json(state)),
+        Some(t) => {
+            if let Some(params) = ingress_config::reality::reality_tls_from_hint(t)
+                .map_err(|e| ApiError::bad_request(e))?
+            {
+                let doc = ingress_config::reality::build_reality_tls_json(&params);
+                return Ok(Some(
+                    serde_json::to_string(&doc).map_err(|e| ApiError::bad_request(e.to_string()))?,
+                ));
+            }
+            Ok(Some(
+                serde_json::to_string(t).map_err(|e| ApiError::bad_request(e.to_string()))?,
+            ))
+        }
+    }
+}
+
+fn xray_doc_for_row(
+    state: &ApiState,
+    row: &deploy_db::GrpcProxySessionRow,
+) -> Result<serde_json::Value, ApiError> {
+    let opts = xray_export_opts(state)?;
+    build_xray_client_config(row, &opts).map_err(ApiError::bad_request)
+}
+
+#[derive(Serialize)]
+pub struct ProxySessionIngressExport {
+    pub xray_config: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SubscriptionQuery {
+    pub format: Option<String>,
 }
 
 pub async fn api_public_proxy_subscription(
     State(state): State<ApiState>,
     Path(token): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    headers: HeaderMap,
+    Query(query): Query<SubscriptionQuery>,
+) -> Result<Response, ApiError> {
     let row = state
         .plane
         .fetch_proxy_invitation_by_subscription_token(token.trim())
@@ -609,16 +981,46 @@ pub async fn api_public_proxy_subscription(
     if row.revoked {
         return Err(ApiError::not_found("subscription revoked"));
     }
-    if chrono::Utc::now() > row.expires_at {
-        return Err(ApiError::not_found("subscription expired"));
+    if let Some(msg) = deploy_core::session_policy::session_public_access_denied(
+        &row.policy_json,
+        row.expires_at,
+        row.active_ms,
+        chrono::Utc::now(),
+    ) {
+        return Err(ApiError::not_found(msg));
     }
     if row.ingress_protocol.is_none() {
         return Err(ApiError::not_found(
             "public ingress is not enabled for this session",
         ));
     }
-    let doc = xray_doc_for_row(&state, &row)?;
-    Ok(Json(doc))
+    let opts = xray_export_opts(&state)?;
+    let format = detect_subscription_format(
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+        headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()),
+        query.format.as_deref(),
+    );
+    match format {
+        SubscriptionFormat::XrayJson => {
+            let doc = build_xray_client_config(&row, &opts).map_err(ApiError::bad_request)?;
+            Ok((
+                [(header::CONTENT_TYPE, "application/json")],
+                Json(doc),
+            )
+                .into_response())
+        }
+        SubscriptionFormat::PlainUri | SubscriptionFormat::Base64Uri => {
+            let body =
+                build_subscription_body(&row, &opts, format).map_err(ApiError::bad_request)?;
+            Ok((
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                body,
+            )
+                .into_response())
+        }
+    }
 }
 
 /// Public JSON for pirate-client: gRPC URL (from env) plus session metadata. Session auth token is not stored server-side; use `session_token` from create response or a full Inbounds export.
@@ -628,6 +1030,20 @@ pub struct PirateBootstrapOut {
     pub kind: &'static str,
     pub version: u32,
     pub grpc_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_item_base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stealth_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_tls_sni: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_keep_alive_interval_secs: Option<u64>,
     pub session_id: String,
     pub board_label: String,
     pub subscription_token: String,
@@ -642,60 +1058,229 @@ pub struct PirateBootstrapOut {
     pub wire_config: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn_client_min_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn_client_update_url: Option<String>,
+    /// Client traffic rules (vpn-client bundles / Xray routing); from policy_json.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_settings: Option<serde_json::Value>,
+    /// Accumulated active time with traffic (ms), for client countdown sync.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_ms: Option<i64>,
 }
 
-pub async fn api_public_pirate_bootstrap(
-    State(state): State<ApiState>,
-    Path(token): Path<String>,
-) -> Result<Json<PirateBootstrapOut>, ApiError> {
-    let grpc_url = state.grpc_public_url.as_deref().ok_or_else(|| {
-        ApiError::service_unavailable(
-            "set DEPLOY_GRPC_PUBLIC_URL (or CONTROL_API_GRPC_PUBLIC_URL) so clients know the gRPC endpoint",
-        )
-    })?;
-    if grpc_url.trim().is_empty() {
-        return Err(ApiError::service_unavailable(
-            "DEPLOY_GRPC_PUBLIC_URL is empty",
-        ));
+const SESSION_TOKEN_NOTE: &str = "Session auth secret was shown only once at creation; paste it from that dialog or from a full Inbounds export (Copy JSON).";
+
+fn vpn_client_update_url(state: &ApiState) -> Option<String> {
+    let base = state
+        .subscription_public_base
+        .as_deref()
+        .or(state.control_api_public_url.as_deref())
+        .or(state.traffic_public_host.as_deref())
+        .or(state.bootstrap_public_host.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())?;
+    Some(format!("{base}/api/v1/public/vpn-client/update"))
+}
+
+async fn enrich_bootstrap_vpn_fields(
+    state: &ApiState,
+    mut out: PirateBootstrapOut,
+) -> Result<PirateBootstrapOut, ApiError> {
+    out.vpn_client_update_url = vpn_client_update_url(state);
+    if let Some(ref db) = state.plane.db {
+        let policy = db
+            .vpn_client_get_policy()
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if policy.min_version != "0.0.0" {
+            out.vpn_client_min_version = Some(policy.min_version);
+        }
     }
-    let row = state
-        .plane
-        .fetch_proxy_invitation_by_subscription_token(token.trim())
-        .await?
-        .ok_or_else(|| ApiError::not_found("unknown subscription"))?;
+    Ok(out)
+}
+
+fn bootstrap_out_from_row(state: &ApiState, row: &GrpcProxySessionRow, subscription_token: String) -> Result<PirateBootstrapOut, ApiError> {
     if row.revoked {
         return Err(ApiError::not_found("subscription revoked"));
     }
-    if chrono::Utc::now() > row.expires_at {
-        return Err(ApiError::not_found("subscription expired"));
+    if let Some(msg) = deploy_core::session_policy::session_public_access_denied(
+        &row.policy_json,
+        row.expires_at,
+        row.active_ms,
+        chrono::Utc::now(),
+    ) {
+        return Err(ApiError::not_found(msg));
     }
+    let traffic_base = traffic_grpc_url(state)?;
     let wire_config = row
         .wire_config_json
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| serde_json::from_str(s).ok());
-    let policy = serde_json::from_str(&row.policy_json).ok();
-    let subscription_token = row
-        .subscription_token
+    let policy = serde_json::from_str::<StoredPolicy>(&row.policy_json).ok();
+    let client_settings = policy
+        .as_ref()
+        .and_then(|p| p.client_settings.clone())
+        .map(|mut cs| {
+            if cs.get("udp_relay_enabled").is_none() {
+                cs["udp_relay_enabled"] = serde_json::json!(true);
+            }
+            if cs.get("udp_relay_mode").is_none() {
+                cs["udp_relay_mode"] = serde_json::json!("full");
+            }
+            cs
+        })
+        .or_else(|| {
+            Some(serde_json::json!({
+                "udp_relay_enabled": true,
+                "udp_relay_mode": "full",
+            }))
+        });
+    let policy = policy.map(|p| {
+        serde_json::json!({
+            "max_session_duration_sec": duration_to_json(p.max_session_duration_sec),
+            "traffic_total_bytes": traffic_to_json(p.traffic_total_bytes),
+            "traffic_bytes_in_limit": traffic_to_json(p.traffic_bytes_in_limit),
+            "traffic_bytes_out_limit": traffic_to_json(p.traffic_bytes_out_limit),
+            "active_idle_timeout_sec": p.active_idle_timeout_sec,
+            "access_schedule": p.access_schedule,
+            "never_expires": p.never_expires,
+            "limit_duration_by_active_time": p.limit_duration_by_active_time,
+            "max_concurrent_devices_per_session": match p.max_concurrent_devices_per_session {
+                None => serde_json::Value::Null,
+                Some(0) => serde_json::json!(-1),
+                Some(n) => serde_json::json!(n),
+            },
+        })
+    });
+    let catalog_item_base = row
+        .catalog_item_base
         .clone()
-        .unwrap_or_else(|| token.trim().to_string());
-    Ok(Json(PirateBootstrapOut {
+        .or_else(|| row.public_id.clone());
+    Ok(PirateBootstrapOut {
         kind: "pirate-bootstrap",
         version: 1,
-        grpc_url: grpc_url.to_string(),
-        session_id: row.session_id,
-        board_label: row.board_label,
+        grpc_url: traffic_base.clone(),
+        traffic_base: Some(traffic_base.clone()),
+        catalog_name: row.catalog_slug.clone(),
+        catalog_item_base: catalog_item_base.clone(),
+        stealth_mode: Some(true),
+        transport_mode: Some("tcp".to_string()),
+        grpc_tls_sni: Some(traffic_tls_sni(state, &traffic_base)),
+        grpc_keep_alive_interval_secs: Some(30),
+        session_id: row.session_id.clone(),
+        board_label: row.board_label.clone(),
         subscription_token,
         session_token: None,
-        session_token_note: Some(
-            "Session auth secret was shown only once at creation; paste it from that dialog or from a full Inbounds export (Copy JSON).",
-        ),
+        session_token_note: Some(SESSION_TOKEN_NOTE),
         expires_at_unix_ms: row.expires_at.timestamp_millis(),
         wire_mode: row.wire_mode.map(|x| x as i32),
         wire_config,
         policy,
-    }))
+        vpn_client_min_version: None,
+        vpn_client_update_url: vpn_client_update_url(state),
+        client_settings,
+        active_ms: Some(row.active_ms.max(0)),
+    })
+}
+
+pub async fn api_public_pirate_bootstrap(
+    State(state): State<ApiState>,
+    Path(token): Path<String>,
+) -> Result<Json<PirateBootstrapOut>, ApiError> {
+    let row = state
+        .plane
+        .fetch_proxy_invitation_by_subscription_token(token.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found("unknown subscription"))?;
+    let subscription_token = row
+        .subscription_token
+        .clone()
+        .unwrap_or_else(|| token.trim().to_string());
+    let out = bootstrap_out_from_row(&state, &row, subscription_token)?;
+    Ok(Json(enrich_bootstrap_vpn_fields(&state, out).await?))
+}
+
+pub async fn api_public_bootstrap_by_id(
+    State(state): State<ApiState>,
+    Path(public_id): Path<String>,
+) -> Result<Json<PirateBootstrapOut>, ApiError> {
+    let row = state
+        .plane
+        .fetch_proxy_invitation_by_public_id(public_id.trim())
+        .await?
+        .ok_or_else(|| ApiError::not_found("unknown bootstrap id"))?;
+    let subscription_token = row
+        .subscription_token
+        .clone()
+        .unwrap_or_default();
+    let out = bootstrap_out_from_row(&state, &row, subscription_token)?;
+    Ok(Json(enrich_bootstrap_vpn_fields(&state, out).await?))
+}
+
+pub async fn api_public_catalog_bootstrap(
+    State(state): State<ApiState>,
+    Path((catalog_name, item_id)): Path<(String, String)>,
+) -> Result<Json<PirateBootstrapOut>, ApiError> {
+    let base = deploy_core::catalog_names::catalog_item_id_base(&item_id);
+    let row = state
+        .plane
+        .fetch_proxy_invitation_by_catalog_item_base(base)
+        .await?
+        .ok_or_else(|| ApiError::not_found("unknown catalog item"))?;
+    if let Some(ref slug) = row.catalog_slug {
+        if slug != catalog_name.trim() {
+            // Client may rotate catalog_name; only item_id base is authoritative.
+            let _ = catalog_name;
+        }
+    }
+    let subscription_token = row.subscription_token.clone().unwrap_or_default();
+    let out = bootstrap_out_from_row(&state, &row, subscription_token)?;
+    Ok(Json(enrich_bootstrap_vpn_fields(&state, out).await?))
+}
+
+#[derive(Deserialize)]
+pub struct ClaimProxySessionBody {
+    pub session_token: String,
+    pub client_pubkey_b64: String,
+}
+
+#[derive(Serialize)]
+pub struct ClaimProxySessionResponse {
+    pub ok: bool,
+    pub session_id: String,
+    pub status: String,
+}
+
+pub async fn api_public_proxy_sessions_claim(
+    State(state): State<ApiState>,
+    Json(body): Json<ClaimProxySessionBody>,
+) -> Result<Json<ClaimProxySessionResponse>, ApiError> {
+    let result = state
+        .plane
+        .claim_proxy_session_pubkey(&body.session_token, &body.client_pubkey_b64)
+        .await?;
+    use deploy_db::ClaimGrpcProxySessionResult as R;
+    match result {
+        R::Claimed { session_id } | R::AlreadyClaimed { session_id } => Ok(Json(
+            ClaimProxySessionResponse {
+                ok: true,
+                session_id,
+                status: "claimed".into(),
+            },
+        )),
+        R::AlreadyClaimedByOther => Err(ApiError::forbidden(
+            "session already claimed by another client key",
+        )),
+        R::NotFound => Err(ApiError::not_found("invalid session token")),
+        R::Revoked => Err(ApiError::not_found("session revoked")),
+        R::Expired => Err(ApiError::not_found("session expired")),
+        R::InvalidPubkey => Err(ApiError::bad_request("client_pubkey_b64 is empty")),
+    }
 }
 
 pub async fn api_proxy_session_xray_config(
@@ -719,4 +1304,113 @@ pub async fn api_proxy_session_xray_config(
     }
     let doc = xray_doc_for_row(&state, &row)?;
     Ok(Json(doc))
+}
+
+pub async fn api_proxy_session_ingress_export(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<ProxySessionIngressExport>, ApiError> {
+    check_api_bearer(&state, &headers)?;
+    let row = state
+        .plane
+        .fetch_proxy_invitation(&session_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    if row.revoked {
+        return Err(ApiError::not_found("session revoked"));
+    }
+    if row.ingress_protocol.is_none() {
+        return Err(ApiError::not_found(
+            "public ingress is not enabled for this session",
+        ));
+    }
+    let opts = xray_export_opts(&state)?;
+    let xray_config = build_xray_client_config(&row, &opts).map_err(ApiError::bad_request)?;
+    let share_uri = build_share_uri(&row, &opts).ok();
+    let subscription_url = subscription_url_for_row(&state, &row);
+    Ok(Json(ProxySessionIngressExport {
+        xray_config,
+        share_uri,
+        subscription_url,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deploy_control::LocalClientConnect;
+
+    fn sample_local_auth() -> LocalClientConnect {
+        LocalClientConnect {
+            token: "tok".into(),
+            url: "https://shop.example.com".into(),
+            pairing: "pair-code".into(),
+        }
+    }
+
+    #[test]
+    fn pairing_connect_auth_uses_catalog_url() {
+        let lc = sample_local_auth();
+        let out = pairing_connect_auth(
+            Some(&lc),
+            Some("https://shop.example.com/catalog/telegram/abc123"),
+        )
+        .unwrap();
+        assert_eq!(out.url, "https://shop.example.com/catalog/telegram/abc123");
+        assert_eq!(out.token, "tok");
+        assert_eq!(out.pairing, "pair-code");
+    }
+
+    #[test]
+    fn pairing_connect_auth_fallback_without_catalog() {
+        let lc = sample_local_auth();
+        let out = pairing_connect_auth(Some(&lc), None).unwrap();
+        assert_eq!(out.url, "https://shop.example.com");
+    }
+
+    #[test]
+    fn pairing_connect_auth_none_when_no_local_auth() {
+        assert!(pairing_connect_auth(None, Some("https://shop.example.com/catalog/x/y")).is_none());
+    }
+
+    #[test]
+    fn auth_vpn_bundle_auth_url_is_catalog_when_stealth() {
+        let lc = sample_local_auth();
+        let catalog = "https://shop.example.com/catalog/discord/pub1";
+        let auth = pairing_connect_auth(Some(&lc), Some(catalog));
+        let bundle = auth_vpn_bundle(
+            "vpn-1",
+            "https://shop.example.com/pub1",
+            "session-key",
+            auth.as_ref(),
+        );
+        let auth_obj = bundle.get("auth").unwrap().as_object().unwrap();
+        assert_eq!(
+            auth_obj.get("url").unwrap().as_str().unwrap(),
+            catalog
+        );
+        assert_eq!(
+            bundle.get("url").unwrap().as_str().unwrap(),
+            "https://shop.example.com/pub1"
+        );
+    }
+
+    /// Mirrors bootstrap_out_from_row calendar gate: never_expires must not 404 on stale expires_at.
+    #[test]
+    fn bootstrap_gate_never_expires_allows_stale_expires_at() {
+        use chrono::TimeZone;
+        let policy_json = r#"{"never_expires":true,"max_session_duration_sec":7200}"#;
+        let expires_at = chrono::Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        let now = chrono::Utc.with_ymd_and_hms(2026, 6, 14, 0, 0, 0).unwrap();
+        assert!(
+            deploy_core::session_policy::session_public_access_denied(
+                policy_json,
+                expires_at,
+                0,
+                now,
+            )
+            .is_none()
+        );
+    }
 }

@@ -294,6 +294,11 @@ fn probe_node_versions(hint: String) -> ToolchainItem {
     probe_multi_simple("node", "Node.js", &programs, &["--version"], hint)
 }
 
+fn hint_cargo() -> String {
+    "https://rustup.rs/ — после установки `~/.cargo/bin` должен быть в PATH; Pirate Desktop подмешивает его при локальной сборке"
+        .into()
+}
+
 fn hint_node() -> String {
     #[cfg(target_os = "macos")]
     {
@@ -429,6 +434,16 @@ pub fn probe_local_toolchain() -> ToolchainReport {
             )
         });
 
+        let t_cargo = sp.spawn(|| {
+            probe_simple(
+                "cargo",
+                "Rust (cargo)",
+                "cargo",
+                &["--version"],
+                hint_cargo(),
+            )
+        });
+
         let t_python = sp.spawn(|| probe_python_versions(hint_python()));
 
         let t_go = sp.spawn(|| probe_simple("go", "Go", "go", &["version"], hint_go()));
@@ -455,6 +470,7 @@ pub fn probe_local_toolchain() -> ToolchainReport {
                 .expect("docker-compose v1 probe panic"),
             t_node.join().expect("node probe panic"),
             t_npm.join().expect("npm probe panic"),
+            t_cargo.join().expect("cargo probe panic"),
             t_python.join().expect("python probe panic"),
             t_go.join().expect("go probe panic"),
             t_nginx.join().expect("nginx probe panic"),

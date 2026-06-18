@@ -59,37 +59,6 @@ fn allowlist(host: &str) -> Result<(), Status> {
     ))
 }
 
-pub(crate) struct ActiveTracker {
-    last: Option<Instant>,
-    idle: Duration,
-    accum_ms: u64,
-}
-
-impl ActiveTracker {
-    pub(crate) fn new(idle_secs: u64) -> Self {
-        Self {
-            last: None,
-            idle: Duration::from_secs(idle_secs.max(1)),
-            accum_ms: 0,
-        }
-    }
-
-    pub(crate) fn accum_ms(&self) -> u64 {
-        self.accum_ms
-    }
-
-    fn bump(&mut self) {
-        let now = Instant::now();
-        if let Some(prev) = self.last {
-            let g = now.saturating_duration_since(prev);
-            if g <= self.idle {
-                self.accum_ms += g.as_millis() as u64;
-            }
-        }
-        self.last = Some(now);
-    }
-}
-
 /// Run VLESS: first gRPC `data` messages must contain a full VLESS request header + optional payload.
 pub async fn run_vless_relay(
     mut inbound: tonic::Streaming<ProxyClientMsg>,
@@ -971,20 +940,13 @@ async fn run_raw_bridge(
         .as_ref()
         .map(|(r, _)| r.bytes_out.max(0) as u64)
         .unwrap_or(0);
-    let base_active_ms = managed_clone
+    let session_active_in = managed_checkpoint
         .as_ref()
-        .map(|(r, _)| r.active_ms.max(0) as u64)
-        .unwrap_or(0);
+        .and_then(|cp| cp.session_active.clone());
+    let session_active_out = session_active_in.clone();
+    let session_active_end = session_active_in.clone();
     let bin_count = bytes_in.clone();
     let bytes_out_in = bytes_out.clone();
-    let idle_secs = managed_clone
-        .as_ref()
-        .map(|(_, p)| p.idle_timeout_sec())
-        .unwrap_or(60);
-    let active = Arc::new(std::sync::Mutex::new(ActiveTracker::new(idle_secs)));
-    let active_in = active.clone();
-    let active_out = active.clone();
-    let active_end = active;
 
     let mut checkpoint_jh: Option<tokio::task::JoinHandle<()>> = None;
     let mut checkpoint_shut: Option<tokio::sync::watch::Sender<bool>> = None;
@@ -993,10 +955,6 @@ async fn run_raw_bridge(
             cp.clone(),
             bytes_in.clone(),
             bytes_out.clone(),
-            {
-                let active_c = active_end.clone();
-                move || active_c.lock().map(|a| a.accum_ms()).unwrap_or(0)
-            },
         );
         checkpoint_jh = Some(jh);
         checkpoint_shut = Some(tx);
@@ -1032,8 +990,8 @@ async fn run_raw_bridge(
                     bin_count.fetch_add(data.len() as u64, Ordering::Relaxed);
                     let mut traffic_exceeded = false;
                     let mut budget_exceeded = false;
-                    if let Ok(mut a) = active_in.lock() {
-                        a.bump();
+                    if let Some(ref sa) = session_active_in {
+                        sa.bump();
                         if let Some(ref pol) = policy_for_t_in {
                             let bi = base_in + bin_count.load(Ordering::Relaxed);
                             let bo = base_out + bytes_out_in.load(Ordering::Relaxed);
@@ -1042,8 +1000,8 @@ async fn run_raw_bridge(
                             if !traffic_exceeded {
                                 budget_exceeded = proxy_session::active_time_budget_exceeded(
                                     pol,
-                                    base_active_ms,
-                                    a.accum_ms,
+                                    sa.total_ms(),
+                                    0,
                                 );
                             }
                         }
@@ -1095,16 +1053,16 @@ async fn run_raw_bridge(
                 Ok(n) => {
                     bout_count.fetch_add(n as u64, Ordering::Relaxed);
                     let mut budget_exceeded = false;
-                    if let Ok(mut a) = active_out.lock() {
-                        a.bump();
+                    if let Some(ref sa) = session_active_out {
+                        sa.bump();
                         if let Some(ref pol) = policy_out {
                             let bi = base_in_out + bytes_in_out.load(Ordering::Relaxed);
                             let bo = base_out_out + bout_count.load(Ordering::Relaxed);
                             let _ = proxy_session::check_traffic_limits(pol, bi, bo);
                             budget_exceeded = proxy_session::active_time_budget_exceeded(
                                 pol,
-                                base_active_ms,
-                                a.accum_ms,
+                                sa.total_ms(),
+                                0,
                             );
                         }
                     }
@@ -1155,7 +1113,10 @@ async fn run_raw_bridge(
     let bo = bytes_out.load(Ordering::Relaxed);
 
     let db_opt_for_hourly = db_opt.clone();
-    let active_ms_u64 = active_end.lock().map(|a| a.accum_ms()).unwrap_or(0);
+    let active_ms_u64 = session_active_end
+        .as_ref()
+        .map(|sa| sa.total_ms())
+        .unwrap_or(0);
 
     if let Some(ref cp) = managed_checkpoint {
         if let Err(e) = flush_managed_tunnel_end(cp, bi, bo, active_ms_u64).await {

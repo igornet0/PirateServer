@@ -34,7 +34,8 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "bundled/cli/pirate"
+      "bundled/cli/pirate",
+      "bundled/cli/sing-box"
     ],
     "macOS": {
       "dmg": {

@@ -194,6 +194,15 @@ pub fn wait_timeout_from_env() -> Option<Duration> {
     Some(Duration::from_secs(sec))
 }
 
+pub fn connect_timeout_from_env() -> Duration {
+    let def = 30u64;
+    let sec = std::env::var("DEPLOY_PROXY_CONNECT_TIMEOUT_SEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(def);
+    Duration::from_secs(sec.max(1))
+}
+
 pub fn checkpoint_interval_from_env() -> Duration {
     let def = 1800u64;
     let sec = std::env::var("DEPLOY_PROXY_TUNNEL_CHECKPOINT_SEC")

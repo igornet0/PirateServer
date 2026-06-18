@@ -15,6 +15,7 @@ export const TRANSLATIONS = {
     "tabs.sectionsAria": "Dashboard sections",
     "tab.status": "Status",
     "tab.inbounds": "Inbounds",
+    "tab.vpnClient": "VPN Client",
     "tab.projects": "Projects",
     "tab.inventory": "Inventory",
     "tab.databases": "Databases",
@@ -68,6 +69,7 @@ export const TRANSLATIONS = {
     "inbounds.colClientsHint":
       "Managed proxy tunnels for this session: total opens and currently open (requires DEPLOY_REDIS_URL on control-api and deploy-server).",
     "inbounds.colExpires": "Expires",
+    "inbounds.colActive": "Active time",
     "inbounds.colTraffic": "Traffic (in / out)",
     "inbounds.colRevoked": "Revoked",
     "inbounds.colMenu": "Menu",
@@ -75,7 +77,13 @@ export const TRANSLATIONS = {
     "inbounds.menuOpenQr": "Show QR code",
     "inbounds.menuCopyJson": "Copy JSON",
     "inbounds.menuCopyUrl": "Copy subscription URL",
+    "inbounds.menuAddTime": "Add time",
     "inbounds.menuRevoke": "Revoke",
+    "inbounds.activeTimeExhausted": "exhausted",
+    "inbounds.activeTimePersistedHint": "persisted total; client may still be connected",
+    "inbounds.addTimePrompt": "Hours to add to the active-time budget:",
+    "inbounds.addTimeInvalidHours": "Enter a number of hours greater than zero.",
+    "inbounds.addTimeInvalid": "This session has no active-time budget to extend.",
     "inbounds.qrTitle": "Session QR",
     "inbounds.qrClose": "Close",
     "inbounds.qrError": "Could not generate QR (payload too large or error). Use Copy JSON instead.",
@@ -99,6 +107,9 @@ export const TRANSLATIONS = {
     "inbounds.ingressConfigRequired": "Ingress JSON is required when public ingress is enabled.",
     "inbounds.ingressConfigJson": "Ingress JSON must be valid JSON.",
     "inbounds.ingressTlsJson": "TLS JSON must be valid JSON.",
+    "inbounds.ingressReloadOk": "sing-box ingress reloaded; listening on ports: {ports}",
+    "inbounds.ingressReloadFailed": "sing-box ingress reload failed: {message}. Run manually: sudo /usr/local/lib/pirate/pirate-host-service.sh reload sing_box_ingress",
+    "inbounds.ingressReloadFailedGeneric": "unknown error",
 
     "inbounds.autoConfigTitle": "Connection autoconfiguration",
     "inbounds.presetSimple": "Simple",
@@ -110,6 +121,9 @@ export const TRANSLATIONS = {
     "inbounds.presetExtrem": "EXTREM",
     "inbounds.presetExtremHint":
       "VLESS + flow, TLS keep-alive hints, bundled anti-adw + ru-full + ru-block-domain JSON slots.",
+    "inbounds.presetStealthRf": "Stealth RF",
+    "inbounds.presetStealthRfHint":
+      "RAW TCP tunnel, RF split-tunnel bundles, stealth_mode + auto transport for catalog gRPC.",
     "inbounds.clientSnippetPlaceholder": "Click a preset above to fill this JSON template.",
 
     "inbounds.fieldHelp.dialogIntro":
@@ -133,7 +147,13 @@ export const TRANSLATIONS = {
     "inbounds.fieldHelp.trafficOut":
       "Cap on bytes from proxy toward the client (download direction). -1 = unlimited.",
     "inbounds.fieldHelp.recipientPubkey":
-      "Optional Ed25519 public key (URL-safe Base64, 32-byte key) to bind the session to another client; empty uses your current dashboard client key.",
+      "Optional: pre-bind to a specific client Ed25519 key (advanced). Leave empty for admin-first flow — the client claims the session via pirate-vpn auth.",
+    "inbounds.authVpnBundleHint":
+      "Share the full JSON with id, url, key, and auth. The client runs: pirate-vpn auth '<json>' then pirate-vpn board --url <url>.",
+    "inbounds.authVpnBundleNoAuth":
+      "Bundle has no auth field — server pairing is unavailable. Provide a separate install JSON or enable gRPC pairing on the server.",
+    "inbounds.noBootstrapHost":
+      "Set DEPLOY_BOOTSTRAP_PUBLIC_HOST in host deploy env (e.g. https://your-domain) and restart control-api — required for bootstrap_url and auth_vpn_bundle.",
     "inbounds.fieldHelp.autoConfig":
       "Presets only change this form and show a template for the local stack client. Traffic rules (JSON bundles) are configured in the client settings file, not on the server session row.",
     "inbounds.fieldHelpIconAria": "Field description",
@@ -420,6 +440,34 @@ export const TRANSLATIONS = {
     "status.hostServer.procTotalSub": "Running on host",
     "loading": "Loading…",
 
+    "vpnClient.heading": "VPN Client releases",
+    "vpnClient.hint":
+      "Publish PirateVPN UI builds for mandatory OTA. Clients poll GET /api/v1/public/vpn-client/update and block VPN until they install the published artifact.",
+    "vpnClient.minVersion": "Min version (mandatory)",
+    "vpnClient.applyMin": "Apply",
+    "vpnClient.refresh": "Refresh",
+    "vpnClient.version": "Version",
+    "vpnClient.platform": "Platform",
+    "vpnClient.arch": "Arch",
+    "vpnClient.upload": "Upload",
+    "vpnClient.uploading": "Uploading…",
+    "vpnClient.uploadMissing": "Choose a file, version, platform, and arch.",
+    "vpnClient.versionRequired": "Version is required.",
+    "vpnClient.empty": "No releases yet.",
+    "vpnClient.published": "Published",
+    "vpnClient.draft": "Draft",
+    "vpnClient.publish": "Publish",
+    "vpnClient.unpublish": "Unpublish",
+    "vpnClient.delete": "Delete",
+    "vpnClient.deleteConfirm": "Delete this release record and storage path reference?",
+    "vpnClient.colVersion": "Version",
+    "vpnClient.colPlatform": "Platform",
+    "vpnClient.colArch": "Arch",
+    "vpnClient.colKind": "Kind",
+    "vpnClient.colSize": "Size",
+    "vpnClient.colStatus": "Status",
+    "vpnClient.colActions": "Actions",
+
     "projects.heading": "Process control",
     "projects.hint":
       "Rollback, stop, or restart the managed app via control-api (gRPC to deploy-server). Same bearer token as above.",
@@ -456,6 +504,9 @@ export const TRANSLATIONS = {
     "nginx.editorPlaceholder": "Load to fetch current config…",
     "nginx.load": "Load",
     "nginx.save": "Save & reload nginx",
+
+    "api.networkError":
+      "API unreachable (network or CORS). Open the dashboard at the same URL as the API, clear localStorage deploy.controlApiBase, or set CONTROL_API_CORS_ORIGINS on control-api.",
 
     "login.blurb":
       "Sign in with the admin account from the server (or skip for open API / static token).",
@@ -533,6 +584,7 @@ export const TRANSLATIONS = {
     "tabs.sectionsAria": "Разделы панели",
     "tab.status": "Статус",
     "tab.inbounds": "Входящие",
+    "tab.vpnClient": "VPN-клиент",
     "tab.projects": "Проекты",
     "tab.inventory": "Инвентарь",
     "tab.databases": "Базы данных",
@@ -587,6 +639,7 @@ export const TRANSLATIONS = {
     "inbounds.colClientsHint":
       "Туннели прокси по этой сессии: всего открытий и сейчас активных (нужен DEPLOY_REDIS_URL у control-api и deploy-server).",
     "inbounds.colExpires": "Истекает",
+    "inbounds.colActive": "Активное время",
     "inbounds.colTraffic": "Трафик (вх / исх)",
     "inbounds.colRevoked": "Отозван",
     "inbounds.colMenu": "Меню",
@@ -594,7 +647,13 @@ export const TRANSLATIONS = {
     "inbounds.menuOpenQr": "QR-код",
     "inbounds.menuCopyJson": "Копировать JSON",
     "inbounds.menuCopyUrl": "Копировать URL подписки",
+    "inbounds.menuAddTime": "Добавить время",
     "inbounds.menuRevoke": "Отозвать",
+    "inbounds.activeTimeExhausted": "исчерпан",
+    "inbounds.activeTimePersistedHint": "сохранённый total; клиент может быть ещё подключён",
+    "inbounds.addTimePrompt": "Сколько часов добавить к лимиту активного времени:",
+    "inbounds.addTimeInvalidHours": "Укажите число часов больше нуля.",
+    "inbounds.addTimeInvalid": "У сессии нет лимита активного времени для продления.",
     "inbounds.qrTitle": "QR сессии",
     "inbounds.qrClose": "Закрыть",
     "inbounds.qrError": "Не удалось сгенерировать QR (слишком большой payload или ошибка). Используйте «Копировать JSON».",
@@ -618,6 +677,9 @@ export const TRANSLATIONS = {
     "inbounds.ingressConfigRequired": "При включённом ingress нужен JSON конфигурации.",
     "inbounds.ingressConfigJson": "Некорректный JSON ingress.",
     "inbounds.ingressTlsJson": "Некорректный JSON TLS.",
+    "inbounds.ingressReloadOk": "sing-box ingress перезагружен; порты: {ports}",
+    "inbounds.ingressReloadFailed": "Не удалось перезагрузить sing-box ingress: {message}. Вручную: sudo /usr/local/lib/pirate/pirate-host-service.sh reload sing_box_ingress",
+    "inbounds.ingressReloadFailedGeneric": "неизвестная ошибка",
 
     "inbounds.autoConfigTitle": "Конфигурация соединения (автонастройка)",
     "inbounds.presetSimple": "Простой",
@@ -629,6 +691,9 @@ export const TRANSLATIONS = {
     "inbounds.presetExtrem": "EXTREM",
     "inbounds.presetExtremHint":
       "VLESS + flow, подсказки по надёжности TLS/keep-alive, три слота правил: anti-adw.json, ru-full.json, ru-block-domain.json.",
+    "inbounds.presetStealthRf": "Stealth RF",
+    "inbounds.presetStealthRfHint":
+      "RAW TCP, RF split-tunnel (@ru-block-domain), stealth_mode и auto transport для catalog gRPC.",
     "inbounds.clientSnippetPlaceholder": "Нажмите пресет выше, чтобы заполнить шаблон JSON.",
 
     "inbounds.fieldHelp.dialogIntro":
@@ -652,7 +717,13 @@ export const TRANSLATIONS = {
     "inbounds.fieldHelp.trafficOut":
       "Лимит байт от прокси к клиенту (направление «выход»). -1 = без лимита.",
     "inbounds.fieldHelp.recipientPubkey":
-      "Необязательный публичный ключ Ed25519 (Base64 URL-safe, 32 байта), чтобы привязать сессию к другому клиенту; пусто — используется ключ текущего клиента панели.",
+      "Необязательно: pre-bind к конкретному ключу клиента (advanced). Пусто — admin-first: клиент привяжет сессию через pirate-vpn auth.",
+    "inbounds.authVpnBundleHint":
+      "Передайте полный JSON с id, url, key и auth. Клиент: pirate-vpn auth '<json>', затем pirate-vpn board --url <url>.",
+    "inbounds.authVpnBundleNoAuth":
+      "В bundle нет auth — pairing на сервере недоступен. Передайте отдельный install JSON или включите gRPC pairing на сервере.",
+    "inbounds.noBootstrapHost":
+      "Задайте DEPLOY_BOOTSTRAP_PUBLIC_HOST в host deploy env (например https://ваш-домен) и перезапустите control-api — нужно для bootstrap_url и auth_vpn_bundle.",
     "inbounds.fieldHelp.autoConfig":
       "Пресеты меняют только эту форму и показывают шаблон для локального клиента. Правила трафика (JSON) настраиваются в файле настроек клиента, а не в строке сессии на сервере.",
     "inbounds.fieldHelpIconAria": "Описание поля",
@@ -941,6 +1012,34 @@ export const TRANSLATIONS = {
     "status.hostServer.procTotalSub": "Процессов на хосте",
     "loading": "Загрузка…",
 
+    "vpnClient.heading": "Релизы VPN-клиента",
+    "vpnClient.hint":
+      "Публикация сборок PirateVPN для обязательного OTA. Клиенты опрашивают GET /api/v1/public/vpn-client/update и блокируют VPN до установки.",
+    "vpnClient.minVersion": "Мин. версия (обязательно)",
+    "vpnClient.applyMin": "Применить",
+    "vpnClient.refresh": "Обновить",
+    "vpnClient.version": "Версия",
+    "vpnClient.platform": "Платформа",
+    "vpnClient.arch": "Архитектура",
+    "vpnClient.upload": "Загрузить",
+    "vpnClient.uploading": "Загрузка…",
+    "vpnClient.uploadMissing": "Выберите файл, версию, платформу и архитектуру.",
+    "vpnClient.versionRequired": "Укажите версию.",
+    "vpnClient.empty": "Релизов пока нет.",
+    "vpnClient.published": "Опубликован",
+    "vpnClient.draft": "Черновик",
+    "vpnClient.publish": "Опубликовать",
+    "vpnClient.unpublish": "Снять",
+    "vpnClient.delete": "Удалить",
+    "vpnClient.deleteConfirm": "Удалить запись релиза?",
+    "vpnClient.colVersion": "Версия",
+    "vpnClient.colPlatform": "Платформа",
+    "vpnClient.colArch": "Архитектура",
+    "vpnClient.colKind": "Тип",
+    "vpnClient.colSize": "Размер",
+    "vpnClient.colStatus": "Статус",
+    "vpnClient.colActions": "Действия",
+
     "projects.heading": "Управление проектами",
     "projects.hint":
       "Откат, остановка или перезапуск приложения через control-api (gRPC к deploy-server). Тот же bearer-токен, что выше.",
@@ -977,6 +1076,9 @@ export const TRANSLATIONS = {
     "nginx.editorPlaceholder": "«Загрузить», чтобы получить текущий конфиг…",
     "nginx.load": "Загрузить",
     "nginx.save": "Сохранить и перезагрузить nginx",
+
+    "api.networkError":
+      "API недоступен (сеть или CORS). Откройте дашборд по тому же URL, что и API, очистите localStorage deploy.controlApiBase или задайте CONTROL_API_CORS_ORIGINS на control-api.",
 
     "login.blurb":
       "Войдите учётной записью администратора с сервера (или пропустите для открытого API / статического токена).",

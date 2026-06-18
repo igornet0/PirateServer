@@ -3,8 +3,12 @@
 mod data_sources;
 mod explorer;
 mod pirate_file_storage;
+mod vpn_client_releases;
 
 pub use data_sources::DataSourceRow;
+pub use vpn_client_releases::{
+    update_required, version_satisfies_min, VpnClientReleasePolicyRow, VpnClientReleaseRow,
+};
 pub use explorer::{
     explorer_columns, explorer_foreign_keys, explorer_schemas, explorer_table_preview,
     explorer_tables, fetch_postgres_server_info, validate_pg_ident, ForeignKeyRow, PostgresServerInfoRow,
@@ -1048,6 +1052,9 @@ impl DbStore {
         board_label: &str,
         token_sha256_hex: &str,
         subscription_token: &str,
+        public_id: &str,
+        catalog_slug: &str,
+        catalog_item_base: &str,
         expires_at: DateTime<Utc>,
         policy_json: &str,
         wire_mode: Option<i32>,
@@ -1067,12 +1074,12 @@ impl DbStore {
                     r#"
             INSERT INTO grpc_proxy_session (
               session_id, client_pubkey_b64, board_label, token_sha256_hex,
-              subscription_token,
+              subscription_token, public_id, catalog_slug, catalog_item_base,
               expires_at, policy_json, wire_mode, wire_config_json,
               ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
               ingress_config_json, ingress_tls_json, ingress_template_version
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             "#,
                 )
                 .bind(&session_id)
@@ -1080,6 +1087,9 @@ impl DbStore {
                 .bind(board_label)
                 .bind(token_sha256_hex)
                 .bind(subscription_token)
+                .bind(public_id)
+                .bind(catalog_slug)
+                .bind(catalog_item_base)
                 .bind(expires_at)
                 .bind(policy_json)
                 .bind(wire_mode.map(|x| x as i16))
@@ -1099,12 +1109,12 @@ impl DbStore {
                     r#"
             INSERT INTO grpc_proxy_session (
               session_id, client_pubkey_b64, board_label, token_sha256_hex,
-              subscription_token,
+              subscription_token, public_id, catalog_slug, catalog_item_base,
               expires_at, policy_json, wire_mode, wire_config_json,
               ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
               ingress_config_json, ingress_tls_json, ingress_template_version
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             "#,
                 )
                 .bind(&session_id)
@@ -1112,6 +1122,9 @@ impl DbStore {
                 .bind(board_label)
                 .bind(token_sha256_hex)
                 .bind(subscription_token)
+                .bind(public_id)
+                .bind(catalog_slug)
+                .bind(catalog_item_base)
                 .bind(exp)
                 .bind(policy_json)
                 .bind(wire_mode)
@@ -1138,7 +1151,8 @@ impl DbStore {
                    created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
                    last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
                    ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
-                   ingress_config_json, ingress_tls_json, ingress_template_version
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
             FROM grpc_proxy_session WHERE token_sha256_hex = $1
         "#;
         let row = match self {
@@ -1168,7 +1182,8 @@ impl DbStore {
                    created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
                    last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
                    ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
-                   ingress_config_json, ingress_tls_json, ingress_template_version
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
             FROM grpc_proxy_session WHERE subscription_token = $1
         "#;
         let row = match self {
@@ -1189,6 +1204,68 @@ impl DbStore {
         Ok(row)
     }
 
+    pub async fn fetch_grpc_proxy_session_by_public_id(
+        &self,
+        public_id: &str,
+    ) -> Result<Option<GrpcProxySessionRow>, DbError> {
+        let q = r#"
+            SELECT session_id, client_pubkey_b64, board_label, token_sha256_hex, subscription_token,
+                   created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
+                   last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
+                   ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
+            FROM grpc_proxy_session WHERE public_id = $1
+        "#;
+        let row = match self {
+            Self::Postgres(pool) => {
+                sqlx::query_as::<_, GrpcProxySessionRow>(q)
+                    .bind(public_id)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            Self::Sqlite(pool) => {
+                sqlx::query_as::<_, GrpcProxySessionRowSqlite>(q)
+                    .bind(public_id)
+                    .fetch_optional(pool)
+                    .await?
+                    .map(Into::into)
+            }
+        };
+        Ok(row)
+    }
+
+    pub async fn fetch_grpc_proxy_session_by_catalog_item_base(
+        &self,
+        catalog_item_base: &str,
+    ) -> Result<Option<GrpcProxySessionRow>, DbError> {
+        let q = r#"
+            SELECT session_id, client_pubkey_b64, board_label, token_sha256_hex, subscription_token,
+                   created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
+                   last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
+                   ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
+            FROM grpc_proxy_session WHERE catalog_item_base = $1
+        "#;
+        let row = match self {
+            Self::Postgres(pool) => {
+                sqlx::query_as::<_, GrpcProxySessionRow>(q)
+                    .bind(catalog_item_base)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            Self::Sqlite(pool) => {
+                sqlx::query_as::<_, GrpcProxySessionRowSqlite>(q)
+                    .bind(catalog_item_base)
+                    .fetch_optional(pool)
+                    .await?
+                    .map(Into::into)
+            }
+        };
+        Ok(row)
+    }
+
     pub async fn fetch_grpc_proxy_session_by_id(
         &self,
         session_id: &str,
@@ -1199,7 +1276,8 @@ impl DbStore {
                    created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
                    last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
                    ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
-                   ingress_config_json, ingress_tls_json, ingress_template_version
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
             FROM grpc_proxy_session WHERE session_id = $1 AND client_pubkey_b64 = $2
         "#;
         let row = match self {
@@ -1314,6 +1392,84 @@ impl DbStore {
     }
 
     /// Revoke by session id only (control-api / operator; not exposed on public gRPC).
+    /// Bind an unclaimed session (`client_pubkey_b64` empty) to the first client that claims it.
+    pub async fn claim_grpc_proxy_session_pubkey(
+        &self,
+        token_sha256_hex: &str,
+        client_pubkey_b64: &str,
+    ) -> Result<ClaimGrpcProxySessionResult, DbError> {
+        let pk = client_pubkey_b64.trim();
+        if pk.is_empty() {
+            return Ok(ClaimGrpcProxySessionResult::InvalidPubkey);
+        }
+        let row = self
+            .fetch_grpc_proxy_session_by_token_sha256(token_sha256_hex)
+            .await?;
+        let Some(row) = row else {
+            return Ok(ClaimGrpcProxySessionResult::NotFound);
+        };
+        if row.revoked {
+            return Ok(ClaimGrpcProxySessionResult::Revoked);
+        }
+        if deploy_core::session_policy::session_public_access_denied(
+            &row.policy_json,
+            row.expires_at,
+            row.active_ms,
+            chrono::Utc::now(),
+        )
+        .is_some()
+        {
+            return Ok(ClaimGrpcProxySessionResult::Expired);
+        }
+        let existing = row.client_pubkey_b64.trim();
+        if !existing.is_empty() {
+            if existing == pk {
+                return Ok(ClaimGrpcProxySessionResult::AlreadyClaimed {
+                    session_id: row.session_id,
+                });
+            }
+            return Ok(ClaimGrpcProxySessionResult::AlreadyClaimedByOther);
+        }
+        let q = r#"
+            UPDATE grpc_proxy_session
+            SET client_pubkey_b64 = $2
+            WHERE token_sha256_hex = $1
+              AND (client_pubkey_b64 = '' OR TRIM(client_pubkey_b64) = '')
+              AND revoked = FALSE
+        "#;
+        let q_sqlite = r#"
+            UPDATE grpc_proxy_session
+            SET client_pubkey_b64 = $2
+            WHERE token_sha256_hex = $1
+              AND (client_pubkey_b64 = '' OR TRIM(client_pubkey_b64) = '')
+              AND revoked = 0
+        "#;
+        let n = match self {
+            Self::Postgres(pool) => {
+                sqlx::query(q)
+                    .bind(token_sha256_hex)
+                    .bind(pk)
+                    .execute(pool)
+                    .await?
+                    .rows_affected()
+            }
+            Self::Sqlite(pool) => {
+                sqlx::query(q_sqlite)
+                    .bind(token_sha256_hex)
+                    .bind(pk)
+                    .execute(pool)
+                    .await?
+                    .rows_affected()
+            }
+        };
+        if n == 0 {
+            return Ok(ClaimGrpcProxySessionResult::AlreadyClaimedByOther);
+        }
+        Ok(ClaimGrpcProxySessionResult::Claimed {
+            session_id: row.session_id,
+        })
+    }
+
     pub async fn revoke_grpc_proxy_session_by_id(&self, session_id: &str) -> Result<u64, DbError> {
         let n = match self {
             Self::Postgres(pool) => {
@@ -1347,7 +1503,8 @@ impl DbStore {
                    created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
                    last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
                    ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
-                   ingress_config_json, ingress_tls_json, ingress_template_version
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
             FROM grpc_proxy_session WHERE session_id = $1
         "#;
         let row = match self {
@@ -1384,7 +1541,8 @@ impl DbStore {
                    created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
                    last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
                    ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
-                   ingress_config_json, ingress_tls_json, ingress_template_version
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
             FROM grpc_proxy_session
             ORDER BY created_at DESC
             LIMIT $1 OFFSET $2
@@ -1401,7 +1559,8 @@ impl DbStore {
                    created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
                    last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
                    ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
-                   ingress_config_json, ingress_tls_json, ingress_template_version
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
             FROM grpc_proxy_session
             WHERE revoked = $3
             ORDER BY created_at DESC
@@ -1420,7 +1579,8 @@ impl DbStore {
                    created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
                    last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
                    ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
-                   ingress_config_json, ingress_tls_json, ingress_template_version
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
             FROM grpc_proxy_session
             ORDER BY created_at DESC
             LIMIT ?1 OFFSET ?2
@@ -1441,7 +1601,8 @@ impl DbStore {
                    created_at, expires_at, policy_json, bytes_in, bytes_out, active_ms,
                    last_activity_at, first_open_at, revoked, wire_mode, wire_config_json,
                    ingress_protocol, ingress_listen_port, ingress_listen_udp_port,
-                   ingress_config_json, ingress_tls_json, ingress_template_version
+                   ingress_config_json, ingress_tls_json, ingress_template_version,
+                   public_id, catalog_slug, catalog_item_base
             FROM grpc_proxy_session
             WHERE revoked = ?3
             ORDER BY created_at DESC
@@ -1927,6 +2088,17 @@ impl TryFrom<SslCertificateRowSqlite> for SslCertificateRow {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimGrpcProxySessionResult {
+    Claimed { session_id: String },
+    AlreadyClaimed { session_id: String },
+    AlreadyClaimedByOther,
+    NotFound,
+    Revoked,
+    Expired,
+    InvalidPubkey,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct GrpcProxySessionRow {
     pub session_id: String,
@@ -1955,6 +2127,12 @@ pub struct GrpcProxySessionRow {
     pub ingress_config_json: Option<String>,
     pub ingress_tls_json: Option<String>,
     pub ingress_template_version: i32,
+    /// Short public id for bootstrap URL (`https://bootstrap-host/{public_id}`).
+    pub public_id: Option<String>,
+    /// Marketplace catalog slug assigned at create.
+    pub catalog_slug: Option<String>,
+    /// Base segment for catalog item_id (client appends random suffix).
+    pub catalog_item_base: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -1981,6 +2159,9 @@ struct GrpcProxySessionRowSqlite {
     ingress_config_json: Option<String>,
     ingress_tls_json: Option<String>,
     ingress_template_version: i64,
+    public_id: Option<String>,
+    catalog_slug: Option<String>,
+    catalog_item_base: Option<String>,
 }
 
 impl From<GrpcProxySessionRowSqlite> for GrpcProxySessionRow {
@@ -2014,6 +2195,9 @@ impl From<GrpcProxySessionRowSqlite> for GrpcProxySessionRow {
             ingress_config_json: r.ingress_config_json,
             ingress_tls_json: r.ingress_tls_json,
             ingress_template_version: r.ingress_template_version.max(1) as i32,
+            public_id: r.public_id,
+            catalog_slug: r.catalog_slug,
+            catalog_item_base: r.catalog_item_base,
         }
     }
 }

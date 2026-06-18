@@ -3,10 +3,147 @@
 use deploy_auth::endpoints_equivalent_for_signing;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn config_dir() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("PIRATE_CLIENT_CONFIG_DIR") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
     dirs::config_dir().map(|d| d.join("pirate-client"))
+}
+
+pub fn config_dir_for_home(home: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        return home
+            .join("Library")
+            .join("Application Support")
+            .join("pirate-client");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        home.join(".config").join("pirate-client")
+    }
+}
+
+fn is_root_euid() -> bool {
+    #[cfg(unix)]
+    {
+        return unsafe { libc::geteuid() } == 0;
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn home_for_os_user(username: &str) -> Option<PathBuf> {
+    let user = username.trim();
+    if user.is_empty() || user == "root" {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("dscl")
+            .args([".", "-read", &format!("/Users/{user}"), "NFSHomeDirectory"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(rest) = line.strip_prefix("NFSHomeDirectory: ") {
+                let home = rest.trim();
+                if !home.is_empty() {
+                    return Some(PathBuf::from(home));
+                }
+            }
+        }
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Some(PathBuf::from(format!("/home/{user}")));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn root_like_home(home: &Path) -> bool {
+    let s = home.to_string_lossy();
+    s == "/var/root" || s == "/root"
+}
+
+pub fn prepare_sudo_board_env() {
+    if !is_root_euid() {
+        return;
+    }
+    if std::env::var("PIRATE_CLIENT_CONFIG_DIR")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+        && std::env::var("PIRATE_SINGBOX_PATH")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    {
+        return;
+    }
+
+    let sudo_user = std::env::var("SUDO_USER")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && s != "root");
+    let Some(user_home) = sudo_user
+        .as_deref()
+        .and_then(home_for_os_user)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(PathBuf::from)
+                .filter(|h| h.is_dir() && !root_like_home(h))
+        })
+    else {
+        return;
+    };
+
+    if std::env::var("HOME")
+        .ok()
+        .map(|h| root_like_home(Path::new(&h)))
+        .unwrap_or(true)
+    {
+        std::env::set_var("HOME", &user_home);
+    }
+
+    if std::env::var("PIRATE_CLIENT_CONFIG_DIR")
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        let cfg = config_dir_for_home(&user_home);
+        std::env::set_var("PIRATE_CLIENT_CONFIG_DIR", &cfg);
+    }
+
+    if std::env::var("PIRATE_SINGBOX_PATH")
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        let sb = config_dir_for_home(&user_home).join("bin").join("sing-box");
+        if sb.is_file() {
+            std::env::set_var("PIRATE_SINGBOX_PATH", &sb);
+        }
+    }
+}
+
+pub fn singbox_install_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = config_dir() {
+        out.push(dir.join("bin").join("sing-box"));
+    }
+    out.push(PathBuf::from("/usr/local/lib/pirate-vpn/sing-box"));
+    out.push(PathBuf::from("/usr/local/libexec/pirate/sing-box"));
+    out
 }
 
 pub fn identity_path() -> Option<PathBuf> {

@@ -21,3 +21,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi"]
 tracing-appender = "0.2"
 dirs = { workspace = true }
 open = "5"
+arboard = "3.4"

@@ -4,8 +4,9 @@ use deploy_client::DeployProgressEvent;
 use deploy_core::pirate_project::PirateManifest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,6 +43,15 @@ struct ControlApiErrorInner {
     message: String,
 }
 
+fn deploy_server_gateway_hint(msg: &str, action: &str) -> bool {
+    let ml = msg.to_ascii_lowercase();
+    let al = action.to_ascii_lowercase();
+    al.contains("proxy session")
+        || ml.contains("deploy-server")
+        || ml.contains("transport error")
+        || ml.contains("grpc_endpoint")
+}
+
 /// Prefer `error.message` from control-api JSON bodies.
 pub fn format_control_api_http_error(
     status: reqwest::StatusCode,
@@ -51,7 +61,13 @@ pub fn format_control_api_http_error(
     if let Ok(v) = serde_json::from_str::<ControlApiErrorPayload>(body) {
         let msg = v.error.message.trim();
         if !msg.is_empty() {
-            return format!("{} (HTTP {} / {})", msg, status.as_u16(), v.error.code);
+            let mut out = format!("{} (HTTP {} / {})", msg, status.as_u16(), v.error.code);
+            if status == reqwest::StatusCode::BAD_GATEWAY && deploy_server_gateway_hint(msg, action) {
+                out.push_str(
+                    " — on the server: check deploy-server is running (systemctl status deploy-server) and GRPC_ENDPOINT matches its listen address (typically http://127.0.0.1:50052 in /etc/pirate-deploy.env)",
+                );
+            }
+            return out;
         }
     }
     let snippet = body.chars().take(400).collect::<String>();
@@ -383,7 +399,7 @@ pub fn ensure_deploy_project_id_for_deploy(
     allocate_and_apply_remote_project_id(project_dir)
 }
 
-fn project_param(project_id: &str) -> Result<String, String> {
+pub(crate) fn project_param(project_id: &str) -> Result<String, String> {
     let raw = project_id.trim();
     let pid = if raw.is_empty() {
         "default".to_string()
@@ -2465,6 +2481,60 @@ pub fn control_api_storage_rename(from: &str, to: &str) -> Result<(), String> {
 /// Files larger than this use `POST /api/v1/storage/upload-sessions` (resumable, same as deploy).
 const STORAGE_RESUMABLE_MIN_BYTES: u64 = 32 * 1024 * 1024;
 
+static STORAGE_UPLOAD_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Progress snapshot for desktop UI during storage upload (`storage-upload-progress` event).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageUploadProgressEvent {
+    /// One of: `hash`, `upload`, `complete`.
+    pub phase: &'static str,
+    pub file_name: String,
+    pub file_index: usize,
+    pub file_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl StorageUploadProgressEvent {
+    fn emit<F: FnMut(Self)>(
+        on_progress: &mut F,
+        phase: &'static str,
+        file_name: &str,
+        file_index: usize,
+        file_count: usize,
+        sent: Option<u64>,
+        total: Option<u64>,
+        detail: Option<String>,
+    ) {
+        on_progress(Self {
+            phase,
+            file_name: file_name.to_string(),
+            file_index,
+            file_count,
+            sent,
+            total,
+            detail,
+        });
+    }
+}
+
+/// Best-effort: stop in-flight storage upload between chunks/files.
+pub fn storage_upload_cancel() {
+    STORAGE_UPLOAD_CANCEL.store(true, Ordering::SeqCst);
+}
+
+fn storage_upload_check_cancel() -> Result<(), String> {
+    if STORAGE_UPLOAD_CANCEL.load(Ordering::SeqCst) {
+        return Err("storage upload cancelled".into());
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct StorageUploadSessionCreateBody {
     path: String,
@@ -2486,10 +2556,31 @@ struct StorageUploadSessionChunkOut {
 }
 
 /// Resumable storage upload: session create → PUT chunks → complete (retries on transient errors).
-fn control_api_storage_upload_resumable(
+fn control_api_storage_upload_resumable<F>(
     local_path: &Path,
     remote_rel: &str,
-) -> Result<String, String> {
+    file_index: usize,
+    file_count: usize,
+    on_progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(StorageUploadProgressEvent),
+{
+    let file_name = local_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("upload.bin");
+    storage_upload_check_cancel()?;
+    StorageUploadProgressEvent::emit(
+        on_progress,
+        "hash",
+        file_name,
+        file_index,
+        file_count,
+        Some(0),
+        None,
+        None,
+    );
     let base =
         load_control_api_base().ok_or_else(|| "control-api base URL is not set".to_string())?;
     let base = normalize_base(&base);
@@ -2508,7 +2599,9 @@ fn control_api_storage_upload_resumable(
         .len();
     let mut hasher = Sha256::new();
     let mut hash_buf = vec![0u8; 1024 * 1024];
+    let mut hash_read: u64 = 0;
     loop {
+        storage_upload_check_cancel()?;
         let n = file
             .read(&mut hash_buf)
             .map_err(|e| format!("read file for sha256 {}: {e}", path.display()))?;
@@ -2516,6 +2609,17 @@ fn control_api_storage_upload_resumable(
             break;
         }
         hasher.update(&hash_buf[..n]);
+        hash_read += n as u64;
+        StorageUploadProgressEvent::emit(
+            on_progress,
+            "hash",
+            file_name,
+            file_index,
+            file_count,
+            Some(hash_read),
+            Some(artifact_bytes),
+            None,
+        );
     }
     let file_sha256 = format!("{:x}", hasher.finalize());
     file.seek(SeekFrom::Start(0))
@@ -2602,8 +2706,20 @@ fn control_api_storage_upload_resumable(
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("seek to offset {offset}: {e}"))?;
 
+    StorageUploadProgressEvent::emit(
+        on_progress,
+        "upload",
+        file_name,
+        file_index,
+        file_count,
+        Some(offset),
+        Some(artifact_bytes),
+        None,
+    );
+
     let mut chunk_buf = vec![0u8; chunk_bytes];
     while offset < artifact_bytes {
+        storage_upload_check_cancel()?;
         let n = file
             .read(&mut chunk_buf)
             .map_err(|e| format!("read chunk at offset {offset}: {e}"))?;
@@ -2660,6 +2776,16 @@ fn control_api_storage_upload_resumable(
                         ));
                     }
                     offset = out.received_bytes;
+                    StorageUploadProgressEvent::emit(
+                        on_progress,
+                        "upload",
+                        file_name,
+                        file_index,
+                        file_count,
+                        Some(offset),
+                        Some(artifact_bytes),
+                        None,
+                    );
                     done = true;
                     break;
                 }
@@ -2711,6 +2837,16 @@ fn control_api_storage_upload_resumable(
                     }
                     return Err(err);
                 }
+                StorageUploadProgressEvent::emit(
+                    on_progress,
+                    "complete",
+                    file_name,
+                    file_index,
+                    file_count,
+                    Some(artifact_bytes),
+                    Some(artifact_bytes),
+                    None,
+                );
                 return Ok(text);
             }
             Err(e) => {
@@ -2727,18 +2863,38 @@ fn control_api_storage_upload_resumable(
     Err(complete_last.unwrap_or_else(|| "storage session complete failed after retries".into()))
 }
 
-/// Multipart: `path` = relative in storage, `file` = local path to read (streamed, no full-file RAM).
-pub fn control_api_storage_upload_file(
+fn control_api_storage_upload_file_with_progress<F>(
     remote_rel: &str,
     local_file: &str,
-) -> Result<String, String> {
+    file_index: usize,
+    file_count: usize,
+    on_progress: &mut F,
+) -> Result<String, String>
+where
+    F: FnMut(StorageUploadProgressEvent),
+{
     let p = Path::new(local_file);
+    let file_name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("upload.bin");
     let file_bytes = std::fs::metadata(p)
         .map_err(|e| format!("stat local file {local_file}: {e}"))?
         .len();
     if file_bytes > STORAGE_RESUMABLE_MIN_BYTES {
-        return control_api_storage_upload_resumable(p, remote_rel);
+        return control_api_storage_upload_resumable(p, remote_rel, file_index, file_count, on_progress);
     }
+    storage_upload_check_cancel()?;
+    StorageUploadProgressEvent::emit(
+        on_progress,
+        "upload",
+        file_name,
+        file_index,
+        file_count,
+        Some(0),
+        Some(file_bytes),
+        None,
+    );
     let base =
         load_control_api_base().ok_or_else(|| "control-api base URL is not set".to_string())?;
     let base = normalize_base(&base);
@@ -2778,11 +2934,70 @@ pub fn control_api_storage_upload_file(
             body.chars().take(500).collect::<String>()
         ));
     }
-    resp.text().map_err(|e| e.to_string())
+    let text = resp.text().map_err(|e| e.to_string())?;
+    StorageUploadProgressEvent::emit(
+        on_progress,
+        "complete",
+        file_name,
+        file_index,
+        file_count,
+        Some(file_bytes),
+        Some(file_bytes),
+        None,
+    );
+    Ok(text)
+}
+
+/// Multipart: `path` = relative in storage, `file` = local path to read (streamed, no full-file RAM).
+pub fn control_api_storage_upload_file(remote_rel: &str, local_file: &str) -> Result<String, String> {
+    control_api_storage_upload_file_with_progress(remote_rel, local_file, 0, 1, &mut |_| {})
+}
+
+/// Upload multiple files with progress callbacks (one invoke from UI).
+pub fn control_api_storage_upload_batch_with_progress<F>(
+    items: &[(String, String)],
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(StorageUploadProgressEvent),
+{
+    STORAGE_UPLOAD_CANCEL.store(false, Ordering::SeqCst);
+    let file_count = items.len();
+    if file_count == 0 {
+        return Ok(());
+    }
+    for (file_index, (remote, local)) in items.iter().enumerate() {
+        storage_upload_check_cancel()?;
+        control_api_storage_upload_file_with_progress(
+            remote,
+            local,
+            file_index,
+            file_count,
+            &mut on_progress,
+        )?;
+    }
+    Ok(())
 }
 
 /// `GET /api/v1/storage/files/download?path=…` — write to `local_path`.
 pub fn control_api_storage_download_file(remote_rel: &str, local_path: &str) -> Result<(), String> {
+    control_api_storage_download_file_with_progress(remote_rel, local_path, &mut |_| {})
+}
+
+/// Download with byte progress (`storage-download-progress` event).
+pub fn control_api_storage_download_file_with_progress<F>(
+    remote_rel: &str,
+    local_path: &str,
+    on_progress: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(StorageUploadProgressEvent),
+{
+    let file_name = remote_rel
+        .trim()
+        .split('/')
+        .next_back()
+        .unwrap_or("download.bin");
     let base =
         load_control_api_base().ok_or_else(|| "control-api base URL is not set".to_string())?;
     let base = normalize_base(&base);
@@ -2793,7 +3008,7 @@ pub fn control_api_storage_download_file(remote_rel: &str, local_path: &str) -> 
         urlencoding::encode(remote_rel.trim())
     );
     let client = crate::http_client::blocking_client()?;
-    let resp = client
+    let mut resp = client
         .get(&url)
         .header("Authorization", format!("Bearer {}", token))
         .send()
@@ -2811,12 +3026,60 @@ pub fn control_api_storage_download_file(remote_rel: &str, local_path: &str) -> 
             body.chars().take(500).collect::<String>()
         ));
     }
-    let bytes = resp.bytes().map_err(|e| e.to_string())?;
+    let total = resp.content_length().unwrap_or(0);
     if let Some(parent) = std::path::Path::new(local_path).parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
     }
-    std::fs::write(local_path, &bytes).map_err(|e| format!("write {}: {e}", local_path))?;
+    let mut out =
+        std::fs::File::create(local_path).map_err(|e| format!("create {}: {e}", local_path))?;
+    StorageUploadProgressEvent::emit(
+        on_progress,
+        "download",
+        file_name,
+        0,
+        1,
+        Some(0),
+        if total > 0 { Some(total) } else { None },
+        None,
+    );
+    let mut buf = [0u8; 256 * 1024];
+    let mut received: u64 = 0;
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("read download body: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("write {}: {e}", local_path))?;
+        received += n as u64;
+        StorageUploadProgressEvent::emit(
+            on_progress,
+            "download",
+            file_name,
+            0,
+            1,
+            Some(received),
+            if total > 0 {
+                Some(total)
+            } else {
+                Some(received.max(1))
+            },
+            None,
+        );
+    }
+    StorageUploadProgressEvent::emit(
+        on_progress,
+        "complete",
+        file_name,
+        0,
+        1,
+        Some(received),
+        Some(received.max(1)),
+        None,
+    );
     Ok(())
 }
 

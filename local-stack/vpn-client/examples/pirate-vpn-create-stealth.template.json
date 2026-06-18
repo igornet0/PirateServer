@@ -1,0 +1,18 @@
+{
+  "type": "pirate-vpn-create-config",
+  "version": 1,
+  "board_label": "",
+  "board_label_random": true,
+  "preset": "stealth-rf",
+  "policy": {
+    "max_session_duration_sec": 14400,
+    "traffic_total_bytes": -1,
+    "traffic_bytes_in_limit": -1,
+    "traffic_bytes_out_limit": -1,
+    "limit_duration_by_active_time": true
+  },
+  "active_time_limit_enabled": true,
+  "active_hours": 4,
+  "ingress": null,
+  "recipient_client_pubkey_b64": ""
+}

@@ -3,6 +3,7 @@ use crate::db_admin::{
     postgres_create_database_for_caller, postgres_create_table, postgres_delete_connection_user,
 };
 use crate::db_migration::host_migration_status;
+use crate::host_services::{reload_singbox_ingress, IngressReloadOutcome};
 use crate::HostDbMigrationStatusView;
 use crate::types::{
     DataSourceItemView, DataSourcesListView, DatabaseColumnsView, DatabaseInfoView,
@@ -223,6 +224,28 @@ pub enum ControlError {
     HostDb(String),
 }
 
+fn fmt_grpc_connect_err(endpoint: &str, action: &str, err: impl std::fmt::Display) -> String {
+    format!("{action}: cannot connect to deploy-server at {endpoint} ({err})")
+}
+
+/// Result of creating a proxy session via control plane (includes optional sing-box reload status).
+pub struct CreateProxyInvitationResult {
+    pub response: CreateConnectionResponse,
+    pub ingress_reload: Option<IngressReloadOutcome>,
+}
+
+/// Result of updating a proxy session via control plane.
+pub struct UpdateProxyInvitationResult {
+    pub response: UpdateProxySettingsResponse,
+    pub ingress_reload: Option<IngressReloadOutcome>,
+}
+
+/// Result of revoking a proxy session via control plane.
+pub struct RevokeProxyInvitationResult {
+    pub revoked: u64,
+    pub ingress_reload: Option<IngressReloadOutcome>,
+}
+
 /// Aggregates deploy-server gRPC, optional DB snapshot, and filesystem layout.
 pub struct ControlPlane {
     deploy_root: PathBuf,
@@ -237,6 +260,8 @@ pub struct ControlPlane {
     pub host_env_path: std::path::PathBuf,
     /// Host + port of `POSTGRES_EXPLORER_URL` to match a discovered `postgresql` instance.
     pub pg_explorer_target: Option<(String, u16)>,
+    /// `pirate-host-service.sh` — sing-box ingress reload after proxy session mutations.
+    pub host_service_dispatch_script: std::path::PathBuf,
 }
 
 impl ControlPlane {
@@ -248,6 +273,7 @@ impl ControlPlane {
         grpc_signing_key: Option<Arc<SigningKey>>,
         host_env_path: std::path::PathBuf,
         pg_explorer_target: Option<(String, u16)>,
+        host_service_dispatch_script: std::path::PathBuf,
     ) -> Self {
         Self {
             deploy_root,
@@ -257,6 +283,7 @@ impl ControlPlane {
             grpc_signing_key,
             host_env_path,
             pg_explorer_target,
+            host_service_dispatch_script,
         }
     }
 
@@ -1921,8 +1948,10 @@ impl ControlPlane {
         ingress_config_json: Option<String>,
         ingress_tls_json: Option<String>,
         ingress_template_version: Option<u32>,
-    ) -> Result<CreateConnectionResponse, ControlError> {
+        client_settings_json: Option<String>,
+    ) -> Result<CreateProxyInvitationResult, ControlError> {
         validate_project_id(&project_id).map_err(|e| ControlError::Grpc(e.to_string()))?;
+        let had_ingress = ingress_protocol.is_some();
         let pid = normalize_project_id(&project_id);
         let sk = self.grpc_signing_key.as_ref().ok_or_else(|| {
             ControlError::Grpc(
@@ -1946,17 +1975,31 @@ impl ControlPlane {
             ingress_config_json,
             ingress_tls_json,
             ingress_template_version,
+            client_settings_json,
         });
         attach_auth_metadata(&mut req, sk, "CreateConnection", &pid, "")
             .map_err(|e| ControlError::Grpc(e.to_string()))?;
         let mut client = DeployServiceClient::connect(self.grpc_endpoint.clone())
             .await
-            .map_err(|e| ControlError::Grpc(e.to_string()))?;
-        client
+            .map_err(|e| {
+                ControlError::Grpc(fmt_grpc_connect_err(
+                    &self.grpc_endpoint,
+                    "create proxy session",
+                    e,
+                ))
+            })?;
+        let response = client
             .create_connection(req)
             .await
             .map_err(|e| ControlError::Grpc(e.to_string()))
-            .map(|r| r.into_inner())
+            .map(|r| r.into_inner())?;
+        let ingress_reload = had_ingress.then(|| {
+            reload_singbox_ingress(&self.host_service_dispatch_script)
+        });
+        Ok(CreateProxyInvitationResult {
+            response,
+            ingress_reload,
+        })
     }
 
     /// Update managed proxy session policy (and optional wire) via deploy-server `UpdateSettings`.
@@ -1973,8 +2016,14 @@ impl ControlPlane {
         ingress_config_json: Option<String>,
         ingress_tls_json: Option<String>,
         ingress_template_version: Option<u32>,
-    ) -> Result<UpdateProxySettingsResponse, ControlError> {
+    ) -> Result<UpdateProxyInvitationResult, ControlError> {
         validate_project_id(&project_id).map_err(|e| ControlError::Grpc(e.to_string()))?;
+        let had_ingress = ingress_protocol.is_some()
+            || ingress_listen_port.is_some()
+            || ingress_listen_udp_port.is_some()
+            || ingress_config_json.is_some()
+            || ingress_tls_json.is_some()
+            || ingress_template_version.is_some();
         let pid = normalize_project_id(&project_id);
         let sk = self.grpc_signing_key.as_ref().ok_or_else(|| {
             ControlError::Grpc(
@@ -1994,17 +2043,31 @@ impl ControlPlane {
             ingress_config_json,
             ingress_tls_json,
             ingress_template_version,
+            client_settings_json: None,
         });
         attach_auth_metadata(&mut req, sk, "UpdateSettings", &pid, "")
             .map_err(|e| ControlError::Grpc(e.to_string()))?;
         let mut client = DeployServiceClient::connect(self.grpc_endpoint.clone())
             .await
-            .map_err(|e| ControlError::Grpc(e.to_string()))?;
-        client
+            .map_err(|e| {
+                ControlError::Grpc(fmt_grpc_connect_err(
+                    &self.grpc_endpoint,
+                    "update proxy session",
+                    e,
+                ))
+            })?;
+        let response = client
             .update_settings(req)
             .await
             .map_err(|e| ControlError::Grpc(e.to_string()))
-            .map(|r| r.into_inner())
+            .map(|r| r.into_inner())?;
+        let ingress_reload = had_ingress.then(|| {
+            reload_singbox_ingress(&self.host_service_dispatch_script)
+        });
+        Ok(UpdateProxyInvitationResult {
+            response,
+            ingress_reload,
+        })
     }
 
     pub async fn list_proxy_invitations(
@@ -2024,16 +2087,33 @@ impl ControlPlane {
             .map_err(Into::into)
     }
 
-    pub async fn revoke_proxy_invitation(&self, session_id: &str) -> Result<u64, ControlError> {
+    pub async fn revoke_proxy_invitation(
+        &self,
+        session_id: &str,
+    ) -> Result<RevokeProxyInvitationResult, ControlError> {
         let db = self.db.as_ref().ok_or_else(|| {
             ControlError::Grpc(
                 "metadata database is not configured (set DEPLOY_SQLITE_URL or DATABASE_URL)"
                     .to_string(),
             )
         })?;
-        db.revoke_grpc_proxy_session_by_id(session_id)
+        let had_ingress = db
+            .fetch_grpc_proxy_session_by_id_only(session_id)
             .await
-            .map_err(Into::into)
+            .map_err(ControlError::from)?
+            .map(|r| r.ingress_protocol.is_some())
+            .unwrap_or(false);
+        let revoked = db
+            .revoke_grpc_proxy_session_by_id(session_id)
+            .await
+            .map_err(ControlError::from)?;
+        let ingress_reload = (had_ingress && revoked > 0).then(|| {
+            reload_singbox_ingress(&self.host_service_dispatch_script)
+        });
+        Ok(RevokeProxyInvitationResult {
+            revoked,
+            ingress_reload,
+        })
     }
 
     pub async fn fetch_proxy_invitation(
@@ -2062,6 +2142,61 @@ impl ControlPlane {
             )
         })?;
         db.fetch_grpc_proxy_session_by_subscription_token(token)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn fetch_proxy_invitation_by_public_id(
+        &self,
+        public_id: &str,
+    ) -> Result<Option<deploy_db::GrpcProxySessionRow>, ControlError> {
+        let db = self.db.as_ref().ok_or_else(|| {
+            ControlError::Grpc(
+                "metadata database is not configured (set DEPLOY_SQLITE_URL or DATABASE_URL)"
+                    .to_string(),
+            )
+        })?;
+        db.fetch_grpc_proxy_session_by_public_id(public_id)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn fetch_proxy_invitation_by_catalog_item_base(
+        &self,
+        catalog_item_base: &str,
+    ) -> Result<Option<deploy_db::GrpcProxySessionRow>, ControlError> {
+        let db = self.db.as_ref().ok_or_else(|| {
+            ControlError::Grpc(
+                "metadata database is not configured (set DEPLOY_SQLITE_URL or DATABASE_URL)"
+                    .to_string(),
+            )
+        })?;
+        db.fetch_grpc_proxy_session_by_catalog_item_base(catalog_item_base)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// First client to call this with a valid session token binds their Ed25519 pubkey (deferred admin-first flow).
+    pub async fn claim_proxy_session_pubkey(
+        &self,
+        session_token: &str,
+        client_pubkey_b64: &str,
+    ) -> Result<deploy_db::ClaimGrpcProxySessionResult, ControlError> {
+        let tok = session_token.trim();
+        if tok.is_empty() {
+            return Ok(deploy_db::ClaimGrpcProxySessionResult::NotFound);
+        }
+        let db = self.db.as_ref().ok_or_else(|| {
+            ControlError::Grpc(
+                "metadata database is not configured (set DEPLOY_SQLITE_URL or DATABASE_URL)"
+                    .to_string(),
+            )
+        })?;
+        let hash = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(tok.as_bytes()))
+        };
+        db.claim_grpc_proxy_session_pubkey(&hash, client_pubkey_b64)
             .await
             .map_err(Into::into)
     }
@@ -2110,6 +2245,7 @@ mod tests {
             None,
             std::path::PathBuf::from("/dev/null"),
             None,
+            std::path::PathBuf::from("/dev/null"),
         );
         let r = p.list_releases("default").unwrap();
         assert!(r.releases.is_empty());
@@ -2129,6 +2265,7 @@ mod tests {
             None,
             std::path::PathBuf::from("/dev/null"),
             None,
+            std::path::PathBuf::from("/dev/null"),
         );
         let r = p.list_releases("default").unwrap();
         assert_eq!(r.releases, vec!["v1", "v2"]);

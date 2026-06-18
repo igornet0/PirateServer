@@ -63,14 +63,14 @@ run_client() {
   cargo run -q -p deploy-client --bin client -- --endpoint "$ENDPOINT" "$@"
 }
 
-echo "==> client deploy v1"
-run_client deploy "$BUILD_DIR" --release v1
+echo "==> client pack-deploy v1"
+run_client pack-deploy "$BUILD_DIR" --release v1
 
 echo "==> client status (expect v1)"
 run_client status
 
-echo "==> client deploy v2"
-run_client deploy "$BUILD_DIR" --release v2
+echo "==> client pack-deploy v2"
+run_client pack-deploy "$BUILD_DIR" --release v2
 
 echo "==> client status (expect v2)"
 run_client status

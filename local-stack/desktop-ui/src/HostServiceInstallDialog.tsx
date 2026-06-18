@@ -7,8 +7,8 @@ const fieldClass =
   "w-full rounded-lg border border-white/10 bg-black/30 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-amber-600/40 focus:outline-none";
 const labelClass = "mb-0.5 block text-[11px] font-medium text-slate-400";
 
-function isParamService(id: string): id is "minio" | "meilisearch" | "postgresql" | "redis" {
-  return id === "minio" || id === "meilisearch" || id === "postgresql" || id === "redis";
+function isParamService(id: string): id is "minio" | "meilisearch" | "postgresql" | "redis" | "sing_box_ingress" {
+  return id === "minio" || id === "meilisearch" || id === "postgresql" || id === "redis" || id === "sing_box_ingress";
 }
 
 type Props = {
@@ -52,6 +52,9 @@ export function HostServiceInstallDialog({ serviceId, displayName, onClose, onCo
   const [redisAclUser, setRedisAclUser] = useState("pirate_redis");
   const [redisPass, setRedisPass] = useState("");
 
+  const [singboxVersion, setSingboxVersion] = useState("1.13.13");
+  const [ingressListen, setIngressListen] = useState("0.0.0.0");
+
   const ackText = useMemo(() => {
     const id = serviceId;
     if (id === "mysql" || id === "mongodb" || id === "mssql" || id === "clickhouse") {
@@ -76,6 +79,12 @@ export function HostServiceInstallDialog({ serviceId, displayName, onClose, onCo
       return tr(
         "Будет создан /etc/pirate-stack-tun-api.env (0.0.0.0:9380/9381 + bearer) и systemctl enable --now pirate-stack-tun-api.",
         "Creates /etc/pirate-stack-tun-api.env (0.0.0.0:9380/9381 + bearer) and runs systemctl enable --now pirate-stack-tun-api.",
+      );
+    }
+    if (id === "sing_box_ingress") {
+      return tr(
+        "Скачает sing-box (linux amd64/arm64), создаст /etc/pirate-ingress.env, сгенерирует config из БД и запустит pirate-sing-box. Нужен ingress-manager из OTA server-stack.",
+        "Downloads sing-box (linux amd64/arm64), creates /etc/pirate-ingress.env, generates config from DB, and starts pirate-sing-box. Requires ingress-manager from server-stack OTA.",
       );
     }
     return tr(
@@ -111,6 +120,9 @@ export function HostServiceInstallDialog({ serviceId, displayName, onClose, onCo
       setRedisAuthMode("requirepass");
       setRedisAclUser("pirate_redis");
       setRedisPass("");
+    } else if (serviceId === "sing_box_ingress") {
+      setSingboxVersion("1.13.13");
+      setIngressListen("0.0.0.0");
     }
   }, [param, serviceId]);
 
@@ -159,6 +171,13 @@ export function HostServiceInstallDialog({ serviceId, displayName, onClose, onCo
       if (redisAuthMode === "acl") {
         e.PIRATE_REDIS_ACL_USERNAME = redisAclUser.trim() || "pirate_redis";
       }
+      onConfirm(e);
+      return;
+    }
+    if (serviceId === "sing_box_ingress") {
+      const e: Record<string, string> = {};
+      if (singboxVersion.trim()) e.PIRATE_SINGBOX_VERSION = singboxVersion.trim();
+      if (ingressListen.trim()) e.INGRESS_LISTEN_ADDRESS = ingressListen.trim();
       onConfirm(e);
       return;
     }
@@ -361,6 +380,20 @@ export function HostServiceInstallDialog({ serviceId, displayName, onClose, onCo
           </div>
         ) : null}
 
+        {param && serviceId === "sing_box_ingress" ? (
+          <div className="mt-4 space-y-3 text-xs">
+            <p className="text-slate-500">{ackText}</p>
+            <div>
+              <label className={labelClass}>PIRATE_SINGBOX_VERSION</label>
+              <input className={fieldClass} value={singboxVersion} onChange={(e) => setSingboxVersion(e.target.value)} />
+            </div>
+            <div>
+              <label className={labelClass}>INGRESS_LISTEN_ADDRESS</label>
+              <input className={fieldClass} value={ingressListen} onChange={(e) => setIngressListen(e.target.value)} />
+            </div>
+          </div>
+        ) : null}
+
         {!param ? (
           <p className="mt-4 text-xs leading-relaxed text-slate-400">{ackText}</p>
         ) : null}
@@ -371,7 +404,9 @@ export function HostServiceInstallDialog({ serviceId, displayName, onClose, onCo
             className={`${btnSm} border border-amber-700/50 bg-amber-950/40 text-amber-100 hover:bg-amber-950/55`}
             onClick={() => (param ? submitParams() : onConfirm({}))}
           >
-            {tr("Установить", "Install")}
+            {serviceId === "stack_tun_api" || serviceId === "sing_box_ingress"
+              ? tr("Включить", "Enable")
+              : tr("Установить", "Install")}
           </button>
           <button type="button" className={`${btnSm} border border-white/10 bg-white/5 text-slate-300`} onClick={onClose}>
             {tr("Отмена", "Cancel")}

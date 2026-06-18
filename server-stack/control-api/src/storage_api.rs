@@ -67,7 +67,7 @@ pub(crate) async fn cleanup_expired_storage_upload_sessions(s: &ApiState) {
     }
 }
 
-fn storage_cfg(s: &ApiState) -> Result<PirateStorageConfig, ApiError> {
+pub(crate) fn storage_cfg(s: &ApiState) -> Result<PirateStorageConfig, ApiError> {
     let root = s
         .storage_root
         .as_ref()

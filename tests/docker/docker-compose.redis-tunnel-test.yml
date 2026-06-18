@@ -101,6 +101,7 @@ services:
     environment:
       CONTROL_API_DIRECT: http://control-api:8080
       GRPC_ENDPOINT: http://deploy-server:50051
+      PIRATE_PLAINTEXT_GRPC_HOSTS: deploy-server
     # Keep entrypoint-deploy.sh so gosu deploy runs the test (same as other runtime services).
     entrypoint: ["/usr/local/bin/entrypoint-deploy.sh"]
     command: ["/bin/bash", "/run.sh"]

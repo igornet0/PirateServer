@@ -1,0 +1,17 @@
+[package]
+name = "tauri-plugin-pirate-vpn"
+version = "0.2.0"
+edition = "2021"
+description = "PirateVPN mobile tunnel plugin (Android VpnService / iOS Network Extension bridge)"
+links = "tauri-plugin-pirate-vpn"
+
+[dependencies]
+tauri = { version = "2", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+pirate-vpn-app = { path = "../vpn-app" }
+vpn-mobile-core = { path = "../vpn-mobile-core" }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

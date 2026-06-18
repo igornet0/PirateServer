@@ -278,8 +278,34 @@ impl From<StorageBindError> for ApiError {
     }
 }
 
-fn map_grpc_control_error(msg: String) -> ApiError {
+fn is_grpc_transport_failure(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
+    lower.contains("transport error")
+        || lower.contains("connection refused")
+        || lower.contains("cannot connect to deploy-server")
+        || lower.contains("connection reset")
+        || lower.contains("tcp connect error")
+        || lower.contains("connect error")
+        || (lower.contains("connect") && lower.contains("deploy-server"))
+}
+
+fn map_grpc_transport_error(msg: String) -> ApiError {
+    ApiError::bad_gateway(format!(
+        "control-api cannot reach deploy-server (is it running? verify GRPC_ENDPOINT matches deploy-server listen address/port, e.g. http://127.0.0.1:50052 in /etc/pirate-deploy.env; also check GRPC_SIGNING_KEY_PATH). Detail: {msg}"
+    ))
+}
+
+fn map_grpc_control_error(msg: String) -> ApiError {
+    if is_grpc_transport_failure(&msg) {
+        return map_grpc_transport_error(msg);
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not found")
+        || lower.contains("not_found")
+        || lower.contains("status: notfound")
+    {
+        return ApiError::not_found(msg);
+    }
     if lower.contains("failed precondition")
         || lower.contains("no active release")
         || lower.contains("ports still listening")
@@ -362,5 +388,42 @@ impl IntoResponse for ApiError {
             },
         };
         (self.status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::response::IntoResponse;
+
+    async fn error_message(err: ApiError) -> String {
+        let resp = err.into_response();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["error"]["message"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn transport_error_maps_to_deploy_server_hint() {
+        let msg = error_message(map_grpc_control_error("transport error".into())).await;
+        assert!(msg.contains("deploy-server"));
+        assert!(msg.contains("GRPC_ENDPOINT"));
+        assert!(msg.contains("50052"));
+    }
+
+    #[tokio::test]
+    async fn grpc_connect_err_maps_to_deploy_server_hint() {
+        let raw = "create proxy session: cannot connect to deploy-server at http://127.0.0.1:50052 (transport error)";
+        let msg = error_message(map_grpc_control_error(raw.into())).await;
+        assert!(msg.contains("deploy-server"));
+        assert!(msg.contains("GRPC_ENDPOINT"));
+    }
+
+    #[tokio::test]
+    async fn failed_precondition_stays_precondition() {
+        let err = map_grpc_control_error("failed precondition: no active release".into());
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
     }
 }

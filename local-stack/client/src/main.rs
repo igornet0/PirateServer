@@ -23,10 +23,13 @@ use deploy_auth::{
     pubkey_b64_url, verify_pair_response, ConnectionBundle, now_unix_ms,
 };
 use deploy_client::{
-    default_version, deploy_directory, fetch_server_stack_info, inspect_bundle_path,
-    read_or_pack_bundle, ssl, upload_server_stack_artifact_with_progress, validate_version_label,
+    default_version, deploy_directory, fetch_server_stack_info,
+    inspect_bundle_path, read_or_pack_bundle, ssl, upload_server_stack_artifact_with_progress,
+    validate_version_label, CheckDeployOptions, print_check_deploy_report, require_project_root,
+    resolve_deploy_cmd_vars_async, resolve_release_version, run_build, run_check_deploy,
 };
 use deploy_core::display_stream::DisplayStreamConfig;
+use deploy_core::pirate_project::PirateManifest;
 use deploy_proto::deploy::{
     ListSessionsRequest, PairRequest, QuerySessionLogsRequest, ReportResourceUsageRequest,
     RollbackRequest, UpdateConnectionProfileRequest,
@@ -130,6 +133,9 @@ enum Commands {
         #[arg(long)]
         identity: Option<PathBuf>,
     },
+    /// Restore macOS system DNS from dns-backup.json after a stuck TUN session.
+    #[command(name = "restore-dns")]
+    RestoreDns,
     /// Pair with the server (install JSON), then call GetStatus and print RTT.
     ///
     /// `current_version` is the active **app** release (symlink `current` under the deploy root). Until the first `deploy`, the server may return `stack@…` (install bundle / binary lineage) or an empty string (shown as `(none)` on older servers).
@@ -139,13 +145,19 @@ enum Commands {
         /// JSON `{"token":"...","url":"...","pairing":"..."}`, path to a file, or omit for stdin.
         bundle: Option<String>,
     },
-    /// Local HTTP CONNECT proxy → server outbound TCP (requires prior `auth`).
+    /// sing-box TUN (default), HTTP CONNECT proxy, or ipstack system tunnel → server outbound TCP (requires prior `auth`).
     ///
     /// Pass the deploy-server gRPC URL with global `--url` / `--endpoint` (or rely on `connection.json` from `pirate auth`).
     Board {
-        /// Listen address for the HTTP proxy (CONNECT).
+        /// Proxy mode: `singbox` (TUN auto-route, default), `connect` (HTTP :3128), or `system` (ipstack TUN).
+        #[arg(long, default_value = "singbox")]
+        mode: String,
+        /// Listen address for the HTTP proxy (CONNECT mode only).
         #[arg(long, default_value = "127.0.0.1:3128")]
         listen: String,
+        /// DNS upstream (DNS-over-TCP through the tunnel in singbox/system modes).
+        #[arg(long, default_value = "1.1.1.1")]
+        dns: String,
         /// Run gRPC reachability, bandwidth probe, and session summary (does not start the proxy).
         #[arg(long)]
         test_connect: bool,
@@ -202,6 +214,18 @@ enum Commands {
         #[arg(long)]
         bundle: Option<String>,
     },
+    /// VPN consumer setup: `--init` prints pubkey for admin; or apply compact `pirate-vpn-auth` bundle `{id,url,key}`.
+    #[command(name = "auth-vpn")]
+    AuthVpn {
+        /// Print Ed25519 public key (send to admin before session create).
+        #[arg(long)]
+        init: bool,
+        /// `pirate-vpn-auth` JSON, file path, or `@file`.
+        bundle: Option<String>,
+        /// Path to `settings.json` (default: pirate-client config dir).
+        #[arg(long)]
+        settings: Option<PathBuf>,
+    },
     /// Merge `pirate-bootstrap` or `pirate-proxy-session` JSON into `settings.json` (per-board gRPC URL + session token).
     ///
     /// Run `pirate auth` first so `connection.json` matches this server. Fetch JSON with `--url` (public pirate-bootstrap) or read `--file`. Session auth token is only in create response or full Inbounds export — pass `--session-token` if the JSON has `session_token: null`.
@@ -220,16 +244,54 @@ enum Commands {
         #[arg(long)]
         settings: Option<PathBuf>,
     },
-    /// Create tar.gz from a directory and upload in chunks.
-    Deploy {
+    /// Pack any directory and upload in chunks (legacy; no pirate.toml required).
+    #[command(name = "pack-deploy", visible_alias = "deploy-dir")]
+    PackDeploy {
         /// Directory to pack (e.g. ./build).
         path: PathBuf,
-        /// Release version label (must match server rules: [a-zA-Z0-9._-]); not `--version` (reserved for `-V` / `--version`).
+        /// Release version label (must match server rules: [a-zA-Z0-9._-]).
         #[arg(long = "release")]
         release: Option<String>,
         /// Chunk size in bytes for streaming.
         #[arg(long, default_value_t = 64 * 1024)]
         chunk_size: usize,
+    },
+    /// Pre-deploy checks: manifest, tests, server conflicts (requires pirate.toml in cwd).
+    #[command(name = "check-deploy")]
+    CheckDeploy {
+        /// Release version label (default: [project].version or timestamp).
+        #[arg(long = "release")]
+        release: Option<String>,
+        /// Skip [test].cmd.
+        #[arg(long)]
+        skip_tests: bool,
+        /// Skip server ValidateDeploy (offline checks only).
+        #[arg(long)]
+        skip_remote: bool,
+        /// JSON report to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deploy project from current directory (requires pirate.toml in cwd).
+    Deploy {
+        /// Release version label (default: [project].version or timestamp).
+        #[arg(long = "release")]
+        release: Option<String>,
+        /// Chunk size in bytes for streaming.
+        #[arg(long, default_value_t = 64 * 1024)]
+        chunk_size: usize,
+        /// Optional deploy note (saved under `.pirate/last-deploy-message.txt`).
+        #[arg(short = 'm', long = "message")]
+        message: Option<String>,
+        /// Run [build].cmd before pack.
+        #[arg(long)]
+        build: bool,
+        /// Always pack `[build]` outputs (skip incremental `[update]` pack).
+        #[arg(long)]
+        full: bool,
+        /// Skip check-deploy before upload.
+        #[arg(long)]
+        skip_check: bool,
     },
     /// Query deployed app version (`current_version`) and process state from GetStatus.
     ///
@@ -548,6 +610,65 @@ fn resolve_endpoint(cli: &Cli) -> String {
 
 fn resolve_endpoint_normalized(cli: &Cli) -> String {
     normalize_endpoint(&resolve_endpoint(cli))
+}
+
+fn require_http_endpoint(cli: &Cli) -> Result<String, i32> {
+    let endpoint = resolve_endpoint_normalized(cli);
+    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+        eprintln!("endpoint must start with http:// or https://");
+        return Err(2);
+    }
+    Ok(endpoint)
+}
+
+fn load_signing_key_for_endpoint(
+    endpoint: &str,
+) -> Result<Option<ed25519_dalek::SigningKey>, Box<dyn std::error::Error>> {
+    if use_signed_requests(endpoint) {
+        Ok(Some(load_or_create_identity()?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn warn_unsigned_endpoint(endpoint: &str) {
+    if !use_signed_requests(endpoint) {
+        if let Some(conn) = load_connection() {
+            if !endpoints_equivalent_for_signing(&conn.url, endpoint) {
+                eprintln!(
+                    "warning: --url {endpoint} does not match paired connection {}; run `pirate auth` for this URL or use unsigned gRPC",
+                    conn.url
+                );
+            }
+        } else {
+            eprintln!(
+                "warning: no paired connection for {endpoint}; run `pirate auth` for signed gRPC"
+            );
+        }
+    }
+}
+
+fn deploy_project_id(manifest: &PirateManifest, cli: &Cli) -> String {
+    let id = manifest.project.deploy_project_id.trim();
+    if id.is_empty() {
+        cli.project.clone()
+    } else {
+        manifest.project.deploy_target_project_id()
+    }
+}
+
+fn require_project_root_or_exit() -> PathBuf {
+    require_project_root().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    })
+}
+
+fn require_http_endpoint_or_exit(cli: &Cli) -> String {
+    match require_http_endpoint(cli) {
+        Ok(e) => e,
+        Err(code) => std::process::exit(code),
+    }
 }
 
 fn read_bundle_text(bundle: &Option<String>) -> Result<String, Box<dyn std::error::Error>> {
@@ -1219,12 +1340,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", pubkey_b64_url(&sk));
             return Ok(());
         }
+        Commands::RestoreDns => {
+            let restored = deploy_client::system_dns::restore_system_dns()?;
+            if restored {
+                eprintln!("system DNS restored from backup");
+            } else {
+                eprintln!("no dns-backup.json found (nothing to restore)");
+            }
+            return Ok(());
+        }
         Commands::Auth { bundle } => {
             run_auth(bundle.clone(), cli.project.clone()).await?;
             return Ok(());
         }
+        Commands::AuthVpn {
+            init,
+            bundle,
+            settings,
+        } => {
+            let sk = load_or_create_identity()?;
+            if *init {
+                deploy_client::auth_vpn::run_init(&sk)?;
+                return Ok(());
+            }
+            let Some(b) = bundle.as_deref() else {
+                eprintln!("provide --init or a pirate-vpn-auth JSON bundle");
+                std::process::exit(2);
+            };
+            let settings_path = settings
+                .clone()
+                .or_else(settings_path)
+                .unwrap_or_else(|| PathBuf::from("settings.json"));
+            deploy_client::auth_vpn::apply_bundle(b, &settings_path).await?;
+            return Ok(());
+        }
         Commands::Board {
+            mode,
             listen,
+            dns,
             test_connect,
             probe_json,
             probe_upload_bytes,
@@ -1233,11 +1386,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             session_token,
             settings,
         } => {
-            let url = resolve_endpoint_normalized(&cli);
-            if !url.starts_with("http://") && !url.starts_with("https://") {
+            deploy_client::config::prepare_sudo_board_env();
+            let settings_path = settings
+                .clone()
+                .or_else(settings_path)
+                .unwrap_or_else(|| PathBuf::from("settings.json"));
+            let raw = resolve_endpoint_normalized(&cli);
+            if !raw.starts_with("http://") && !raw.starts_with("https://") {
                 eprintln!("URL must start with http:// or https://");
                 std::process::exit(2);
             }
+            let (resolved_token, resolved_board) =
+                deploy_client::auth_vpn::resolve_board_from_vpn_url(
+                    &raw,
+                    session_token.as_deref(),
+                    board.as_deref(),
+                );
+            let mut session_token_eff = resolved_token.or(session_token.clone());
+            let mut board_eff = resolved_board.or(board.clone());
+
+            let grpc_raw = if deploy_client::bootstrap_apply::is_bootstrap_launch_url(&raw) {
+                let json = deploy_client::bootstrap_apply::load_json_from_file_or_url(None, Some(&raw))
+                    .await
+                    .unwrap_or_else(|e| {
+                        eprintln!("bootstrap: {e}");
+                        std::process::exit(2);
+                    });
+                if let Err(e) = deploy_client::bootstrap_apply::apply_bootstrap_json(
+                    &json,
+                    session_token_eff.as_deref(),
+                    &settings_path,
+                ) {
+                    eprintln!("bootstrap: {e}");
+                    std::process::exit(2);
+                }
+                eprintln!("pirate board: applied bootstrap from {raw}");
+                if let Some(label) = json.get("board_label").and_then(|v| v.as_str()) {
+                    let label = label.trim().to_string();
+                    if !label.is_empty() {
+                        board_eff = Some(label);
+                    }
+                }
+                if let Ok(file) = settings::load_settings_from_path(&settings_path) {
+                    if let Some(ref bid) = board_eff {
+                        if let Some(b) = file.boards.get(bid) {
+                            session_token_eff = b.session_token.clone();
+                        }
+                    }
+                }
+                json.get("traffic_base")
+                    .or_else(|| json.get("grpc_url"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or(raw.clone())
+            } else {
+                raw.clone()
+            };
+            let url = match deploy_client::endpoint_resolve::resolve_board_endpoint(&grpc_raw).await {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("{e}");
+                    eprintln!(
+                        "Pair/auth can still use http://…; configure TLS termination (nginx stream) for encrypted board traffic."
+                    );
+                    std::process::exit(2);
+                }
+            };
             if !use_signed_requests(&url) {
                 eprintln!(
                     "no paired connection for this URL. Run: pirate auth '<install-json>' first"
@@ -1260,28 +1474,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
             } else {
-                let settings_path = settings
-                    .clone()
-                    .or_else(settings_path)
-                    .unwrap_or_else(|| PathBuf::from("settings.json"));
                 let snap = settings::init_global_settings(settings_path)?;
                 let pool = std::sync::Arc::new(ConnectionManager::new(512));
                 let conn_url = load_connection()
                     .map(|c| c.url)
                     .unwrap_or_else(|| url.clone());
-                board::run_board(
-                    listen,
-                    url.as_str(),
-                    conn_url.as_str(),
-                    &sk,
-                    &cli.project,
-                    board.as_deref().unwrap_or(""),
-                    snap,
-                    pool,
-                    session_token.as_deref(),
-                    None,
-                )
-                .await?;
+                let board_id = board_eff.as_deref().unwrap_or("");
+                let mode_lc = mode.trim().to_ascii_lowercase();
+                match mode_lc.as_str() {
+                    "singbox" | "tun" | "" => {
+                        deploy_client::singbox_tunnel::run_singbox_tunnel(
+                            url.as_str(),
+                            conn_url.as_str(),
+                            &sk,
+                            &cli.project,
+                            board_id,
+                            snap,
+                            pool,
+                            session_token_eff.as_deref(),
+                            None,
+                            dns,
+                        )
+                        .await?;
+                    }
+                    "connect" | "proxy" => {
+                        board::run_board(
+                            listen,
+                            url.as_str(),
+                            conn_url.as_str(),
+                            &sk,
+                            &cli.project,
+                            board_id,
+                            snap,
+                            pool,
+                            session_token_eff.as_deref(),
+                            None,
+                            false,
+                        )
+                        .await?;
+                    }
+                    "system" | "vpn" | "ipstack" => {
+                        deploy_client::system_tunnel::run_system_tunnel(
+                            url.as_str(),
+                            conn_url.as_str(),
+                            &sk,
+                            &cli.project,
+                            board_id,
+                            snap,
+                            pool,
+                            session_token_eff.as_deref(),
+                            None,
+                            dns,
+                        )
+                        .await?;
+                    }
+                    other => {
+                        eprintln!(
+                            "unknown board mode {other:?}; use singbox, connect, or system"
+                        );
+                        std::process::exit(2);
+                    }
+                }
             }
             return Ok(());
         }
@@ -1495,26 +1748,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        Commands::Deploy {
+        Commands::PackDeploy {
             path,
             release,
             chunk_size,
         } => {
-            let endpoint = resolve_endpoint_normalized(&cli);
-            if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-                eprintln!("endpoint must start with http:// or https://");
-                std::process::exit(2);
-            }
+            let endpoint = require_http_endpoint_or_exit(&cli);
 
             let version = release.clone().unwrap_or_else(default_version);
             validate_version_label(&version)?;
 
             eprintln!("packing {} …", path.display());
-            let sk = if use_signed_requests(&endpoint) {
-                Some(load_or_create_identity()?)
-            } else {
-                None
-            };
+            let sk = load_signing_key_for_endpoint(&endpoint)?;
             let resp = deploy_directory(
                 &endpoint,
                 path.as_path(),
@@ -1522,6 +1767,126 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &cli.project,
                 *chunk_size,
                 sk.as_ref(),
+                None,
+                false,
+            )
+            .await?;
+            println!(
+                "status={} deployed_version={} bytes={} chunks={}",
+                resp.response.status,
+                resp.response.deployed_version,
+                resp.artifact_bytes,
+                resp.chunk_count
+            );
+        }
+        Commands::CheckDeploy {
+            release,
+            skip_tests,
+            skip_remote,
+            json,
+        } => {
+            let _root = require_project_root_or_exit();
+            let endpoint = require_http_endpoint_or_exit(&cli);
+            warn_unsigned_endpoint(&endpoint);
+
+            let manifest = PirateManifest::read_file(&_root.join("pirate.toml"))
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            let version = resolve_release_version(&manifest, release.as_deref())?;
+            validate_version_label(&version)?;
+
+            let sk = load_signing_key_for_endpoint(&endpoint)?;
+            let signing_available = sk.is_some();
+            let report = run_check_deploy(CheckDeployOptions {
+                version,
+                endpoint: endpoint.clone(),
+                run_tests: !skip_tests,
+                skip_remote: *skip_remote,
+                signing_available,
+                signing_key: sk,
+                host_services: None,
+            })
+            .await?;
+
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_check_deploy_report(&report);
+            }
+
+            if !report.ready {
+                std::process::exit(1);
+            }
+        }
+        Commands::Deploy {
+            release,
+            chunk_size,
+            message,
+            build,
+            full,
+            skip_check,
+        } => {
+            let root = require_project_root_or_exit();
+            let endpoint = require_http_endpoint_or_exit(&cli);
+            warn_unsigned_endpoint(&endpoint);
+
+            let manifest_path = root.join("pirate.toml");
+            let manifest = PirateManifest::read_file(&manifest_path)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.to_string().into() })?;
+            let version = resolve_release_version(&manifest, release.as_deref())?;
+            validate_version_label(&version)?;
+            let project_id = deploy_project_id(&manifest, &cli);
+
+            let sk = load_signing_key_for_endpoint(&endpoint)?;
+            let signing_available = sk.is_some();
+
+            if !skip_check {
+                let report = run_check_deploy(CheckDeployOptions {
+                    version: version.clone(),
+                    endpoint: endpoint.clone(),
+                    run_tests: true,
+                    skip_remote: false,
+                    signing_available,
+                    signing_key: sk,
+                    host_services: None,
+                })
+                .await?;
+                print_check_deploy_report(&report);
+                if !report.ready {
+                    eprintln!("deploy aborted: check-deploy reported blockers");
+                    std::process::exit(1);
+                }
+            }
+
+            let sk = load_signing_key_for_endpoint(&endpoint)?;
+
+            if *build {
+                let cmd_vars =
+                    resolve_deploy_cmd_vars_async(&root, None, &endpoint, sk.as_ref()).await?;
+                let build_result = run_build(&root, Some(&cmd_vars))?;
+                if !build_result.ok {
+                    eprintln!("build failed (exit={:?})", build_result.exit_code);
+                    std::process::exit(1);
+                }
+            }
+
+            if let Some(msg) = message {
+                let dir = root.join(".pirate");
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("last-deploy-message.txt"), msg)?;
+            }
+
+            let cmd_vars =
+                resolve_deploy_cmd_vars_async(&root, None, &endpoint, sk.as_ref()).await?;
+            eprintln!("deploying {} ({}) …", root.display(), version);
+            let resp = deploy_directory(
+                &endpoint,
+                root.as_path(),
+                &version,
+                &project_id,
+                *chunk_size,
+                sk.as_ref(),
+                Some(&cmd_vars),
+                *full,
             )
             .await?;
             println!(
@@ -1722,6 +2087,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &cli.project,
                         *chunk_size,
                         sk.as_ref(),
+                        None,
+                        false,
                     )
                     .await?;
                     println!(
@@ -1869,4 +2236,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_parse_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn parses_check_deploy() {
+        let cli = Cli::try_parse_from([
+            "pirate",
+            "check-deploy",
+            "--url",
+            "http://127.0.0.1:50051",
+            "--skip-tests",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::CheckDeploy {
+                skip_tests,
+                skip_remote,
+                json,
+                ..
+            }) => {
+                assert!(skip_tests);
+                assert!(!skip_remote);
+                assert!(json);
+            }
+            other => panic!("expected check-deploy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_project_deploy() {
+        let cli = Cli::try_parse_from([
+            "pirate",
+            "deploy",
+            "--build",
+            "--skip-check",
+            "--release",
+            "0.1.0",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Deploy {
+                build,
+                skip_check,
+                release,
+                ..
+            }) => {
+                assert!(build);
+                assert!(skip_check);
+                assert_eq!(release.as_deref(), Some("0.1.0"));
+            }
+            other => panic!("expected deploy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_pack_deploy() {
+        let cli = Cli::try_parse_from(["pirate", "pack-deploy", "./build", "--release", "v1"])
+            .unwrap();
+        match cli.command {
+            Some(Commands::PackDeploy { path, release, .. }) => {
+                assert_eq!(path, PathBuf::from("./build"));
+                assert_eq!(release.as_deref(), Some("v1"));
+            }
+            other => panic!("expected pack-deploy, got {other:?}"),
+        }
+    }
 }

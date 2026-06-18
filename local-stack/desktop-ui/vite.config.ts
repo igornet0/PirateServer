@@ -43,6 +43,7 @@ export default defineConfig({
             return "monaco";
           if (id.includes("@xterm")) return "xterm";
           if (id.includes("uplot")) return "uplot";
+          if (id.includes("/qrcode/") || id.includes("\\qrcode\\")) return "qrcode";
           if (id.includes("@tanstack")) return "tanstack";
           if (
             id.includes("/react-dom/") ||

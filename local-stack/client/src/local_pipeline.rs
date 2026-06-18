@@ -1,6 +1,7 @@
 //! Local build / test / docker / smoke (`pirate build`, `pirate test`, `pirate test-local`).
 
-use deploy_core::cmd_template::resolve_cmd_template;
+use deploy_core::dev_shell_env_overrides;
+use deploy_core::cmd_template::resolve_cmd_template_with_defaults;
 use deploy_core::pirate_project::PirateManifest;
 use deploy_core::process_manager;
 use std::collections::BTreeMap;
@@ -26,8 +27,11 @@ fn run_shell_cwd(cmd: &str, cwd: &Path) -> Result<std::process::Output, String> 
     let mut c = std::process::Command::new("sh");
     c.arg("-c")
         .arg(cmd)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
+        .current_dir(cwd);
+    for (k, v) in dev_shell_env_overrides() {
+        c.env(k, v);
+    }
+    c.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     c.output().map_err(|e| format!("spawn: {e}"))
@@ -49,7 +53,7 @@ pub fn run_build(
     cmd_vars: Option<&BTreeMap<String, String>>,
 ) -> Result<StepResult, String> {
     let m = load_manifest(project_root)?;
-    let cmd = resolve_cmd_template(&m.build.cmd, cmd_vars)?;
+    let cmd = resolve_cmd_template_with_defaults(&m.build.cmd, cmd_vars, None)?;
     let out = run_shell_cwd(&cmd, project_root)?;
     let ok = out.status.success();
     Ok(StepResult {
@@ -66,7 +70,7 @@ pub fn run_test(
     cmd_vars: Option<&BTreeMap<String, String>>,
 ) -> Result<StepResult, String> {
     let m = load_manifest(project_root)?;
-    let cmd = resolve_cmd_template(&m.test.cmd, cmd_vars)?;
+    let cmd = resolve_cmd_template_with_defaults(&m.test.cmd, cmd_vars, None)?;
     let out = run_shell_cwd(&cmd, project_root)?;
     let ok = out.status.success();
     Ok(StepResult {
@@ -160,15 +164,21 @@ pub fn test_local_docker(project_root: &Path, image_tag: &str) -> Result<StepRes
     let m = load_manifest(project_root)?;
     ensure_dockerfile(project_root)?;
     let port = m.health.port;
-    let path = if m.health.path.is_empty() {
+    let health_path = if m.health.path.is_empty() {
         "/".to_string()
     } else {
         m.health.path.clone()
     };
 
-    let build = std::process::Command::new("docker")
+    let shell_env = dev_shell_env_overrides();
+    let mut build_cmd = std::process::Command::new("docker");
+    build_cmd
         .args(["build", "-t", image_tag, "."])
-        .current_dir(project_root)
+        .current_dir(project_root);
+    for (k, v) in &shell_env {
+        build_cmd.env(k, v);
+    }
+    let build = build_cmd
         .output()
         .map_err(|e| format!("docker build: {e}"))?;
     if !build.status.success() {
@@ -193,6 +203,9 @@ pub fn test_local_docker(project_root: &Path, image_tag: &str) -> Result<StepRes
         image_tag,
     ])
     .current_dir(project_root);
+    for (k, v) in &shell_env {
+        run.env(k, v);
+    }
     let up = run.output().map_err(|e| format!("docker run: {e}"))?;
     if !up.status.success() {
         return Ok(StepResult {
@@ -204,14 +217,17 @@ pub fn test_local_docker(project_root: &Path, image_tag: &str) -> Result<StepRes
     }
 
     std::thread::sleep(Duration::from_secs(2));
-    let url = format!("http://127.0.0.1:{}{}", port, path);
+    let url = format!("http://127.0.0.1:{}{}", port, health_path);
     let ok_http = process_manager::http_health_check(
         &url,
         Duration::from_millis(m.health.timeout_ms.max(1000)),
     );
-    let _ = std::process::Command::new("docker")
-        .args(["stop", &name])
-        .output();
+    let mut stop_cmd = std::process::Command::new("docker");
+    stop_cmd.args(["stop", &name]);
+    for (k, v) in &shell_env {
+        stop_cmd.env(k, v);
+    }
+    let _ = stop_cmd.output();
 
     Ok(StepResult {
         step: "test-local".to_string(),

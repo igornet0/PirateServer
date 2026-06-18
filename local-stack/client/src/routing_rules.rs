@@ -31,10 +31,20 @@ pub fn tunnel_decision(
     global: &GlobalSettings,
     rules: Option<&CompiledDefaultRules>,
 ) -> Result<TunnelDecision, String> {
-    match global.traffic_rule_source() {
+    let decision = match global.traffic_rule_source() {
         TrafficRuleSource::Merged => tunnel_decision_merged(host, board, global, rules),
         TrafficRuleSource::Bundles => tunnel_decision_bundles(host, board, global, rules),
         TrafficRuleSource::Board => tunnel_decision_board(host, board, global, rules),
+    }?;
+    Ok(apply_fail_closed(decision, global.fail_closed))
+}
+
+/// In fail-closed mode, force all non-blocked traffic through the tunnel (no local direct egress).
+pub fn apply_fail_closed(decision: TunnelDecision, fail_closed: bool) -> TunnelDecision {
+    if fail_closed && decision == TunnelDecision::Direct {
+        TunnelDecision::Tunnel
+    } else {
+        decision
     }
 }
 
@@ -45,33 +55,35 @@ fn tunnel_decision_merged(
     global: &GlobalSettings,
     rules: Option<&CompiledDefaultRules>,
 ) -> Result<TunnelDecision, String> {
-    // 1) Block: board anti-adw ∪ JSON `_block`
+    let json_our = rules.map(CompiledDefaultRules::our_has_rules).unwrap_or(false);
+
+    // Split-tunnel: `_our` before `_block` so YouTube/Telegram win over ad IP CIDR.
+    if json_our {
+        if let Some(r) = rules {
+            if r.our_matches_host(host) {
+                return Ok(TunnelDecision::Tunnel);
+            }
+            if r.block.matches_host(host) {
+                return Ok(TunnelDecision::Block);
+            }
+        }
+        return Ok(TunnelDecision::Direct);
+    }
+
     if let Some(r) = rules {
         if r.block.matches_host(host) {
             return Ok(TunnelDecision::Block);
         }
     }
 
-    // 2) Split-tunnel allowlist: JSON `_our` (merged)
-    let json_our = rules.map(CompiledDefaultRules::our_has_rules).unwrap_or(false);
-    let split_on = json_our;
-    if split_on {
-        let our_match = rules
-            .map(|r| r.our.matches_host(host))
-            .unwrap_or(false);
-        if !our_match {
-            return Ok(TunnelDecision::Direct);
-        }
-    }
-
-    // 4) JSON `_pass` ∪ global ∪ board bypass
+    // JSON `_pass` ∪ global ∪ board bypass
     let g_m = BypassMatcher::from_rules(&global.bypass)?;
     let b_m = BypassMatcher::from_rules(&board.bypass)?;
     if g_m.matches_host(host) || b_m.matches_host(host) {
         return Ok(TunnelDecision::Direct);
     }
     if let Some(r) = rules {
-        if r.pass.matches_host(host) {
+        if r.pass_matches_host(host) {
             return Ok(TunnelDecision::Direct);
         }
     }
@@ -86,19 +98,22 @@ fn tunnel_decision_bundles(
     global: &GlobalSettings,
     rules: Option<&CompiledDefaultRules>,
 ) -> Result<TunnelDecision, String> {
+    let json_our = rules.map(CompiledDefaultRules::our_has_rules).unwrap_or(false);
+    if json_our {
+        if let Some(r) = rules {
+            if r.our_matches_host(host) {
+                return Ok(TunnelDecision::Tunnel);
+            }
+            if r.block.matches_host(host) {
+                return Ok(TunnelDecision::Block);
+            }
+        }
+        return Ok(TunnelDecision::Direct);
+    }
+
     if let Some(r) = rules {
         if r.block.matches_host(host) {
             return Ok(TunnelDecision::Block);
-        }
-    }
-
-    let json_our = rules.map(CompiledDefaultRules::our_has_rules).unwrap_or(false);
-    if json_our {
-        let our_match = rules
-            .map(|r| r.our.matches_host(host))
-            .unwrap_or(false);
-        if !our_match {
-            return Ok(TunnelDecision::Direct);
         }
     }
 
@@ -107,7 +122,7 @@ fn tunnel_decision_bundles(
         return Ok(TunnelDecision::Direct);
     }
     if let Some(r) = rules {
-        if r.pass.matches_host(host) {
+        if r.pass_matches_host(host) {
             return Ok(TunnelDecision::Direct);
         }
     }
@@ -205,6 +220,160 @@ mod tests {
             tunnel_decision("global.bypass.host", &b, &g2, Some(&rules)).unwrap(),
             TunnelDecision::Direct,
             "global bypass still applies in bundles mode"
+        );
+    }
+
+    #[test]
+    fn fail_closed_overrides_direct() {
+        let mut g = global();
+        g.fail_closed = true;
+        g.bypass = vec!["local.test".into()];
+        let b = board();
+        assert_eq!(
+            tunnel_decision("local.test", &b, &g, None).unwrap(),
+            TunnelDecision::Tunnel
+        );
+    }
+
+    #[test]
+    fn split_our_before_block_on_conflict() {
+        let g = global();
+        let b = board();
+
+        let mut rules = CompiledDefaultRules::default();
+        rules.our = HostRuleSet::compile_from_strings(&["youtube.com".into()]).unwrap();
+        rules.block = HostRuleSet::compile_from_strings(&[
+            "youtube.com".into(),
+            "142.250.0.0/15".into(),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            tunnel_decision("youtube.com", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel,
+            "_our must win over _block for the same host"
+        );
+        assert_eq!(
+            tunnel_decision("doubleclick.net", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Direct,
+            "non-our, non-block host goes direct in split mode"
+        );
+    }
+
+    #[test]
+    fn rf_preset_youtube_tunnels_ads_block() {
+        use crate::default_rules::{compile_default_rules, DefaultRulesPaths};
+
+        let paths = DefaultRulesPaths {
+            block_json: Some("@anti-adw".into()),
+            pass_json: Some("@ru-full".into()),
+            our_json: Some("@ru-block-domain".into()),
+            ..Default::default()
+        };
+        let rules = compile_default_rules(&paths, std::path::Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        let g = global();
+        let b = board();
+
+        assert_eq!(
+            tunnel_decision("youtube.com", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel
+        );
+        assert_eq!(
+            tunnel_decision("grok.com", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel
+        );
+        assert_eq!(
+            tunnel_decision("chatgpt.com", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel
+        );
+        assert_eq!(
+            tunnel_decision("openai.com", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel
+        );
+        assert_eq!(
+            tunnel_decision("194.221.250.50", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel
+        );
+        assert_eq!(
+            tunnel_decision("142.251.1.1", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel
+        );
+        assert!(!rules.block.matches_host("142.251.1.1"));
+        assert_eq!(
+            tunnel_decision("doubleclick.net", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Block
+        );
+        assert_eq!(
+            tunnel_decision("yandex.ru", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Direct
+        );
+    }
+
+    #[test]
+    fn full_vpn_preset_ru_direct_rest_tunnels() {
+        use crate::default_rules::{compile_default_rules, DefaultRulesPaths};
+
+        let paths = DefaultRulesPaths {
+            block_json: Some("@anti-adw".into()),
+            pass_json: Some("@ru-full".into()),
+            ..Default::default()
+        };
+        let rules = compile_default_rules(&paths, std::path::Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        let g = global();
+        let b = board();
+
+        assert!(!rules.our_has_rules());
+        assert!(rules.pass_matches_host("2ip.ru"));
+        assert_eq!(
+            tunnel_decision("yandex.ru", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Direct
+        );
+        assert_eq!(
+            tunnel_decision("2ip.ru", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Direct
+        );
+        assert_eq!(
+            tunnel_decision("google.com", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel
+        );
+        assert_eq!(
+            tunnel_decision("doubleclick.net", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Block
+        );
+    }
+
+    #[test]
+    fn our_extra_auth_domains_tunnel() {
+        use crate::default_rules::{compile_default_rules, DefaultRulesPaths};
+
+        let paths = DefaultRulesPaths {
+            block_json: Some("@anti-adw".into()),
+            pass_json: Some("@ru-full".into()),
+            our_json: Some("@ru-block-domain".into()),
+            our_extra: vec![
+                "accounts.google.com".into(),
+                "auth0.com".into(),
+                "challenges.cloudflare.com".into(),
+            ],
+            pass_extra: vec!["cursor.sh".into(), "*.cursor.sh".into()],
+        };
+        let rules = compile_default_rules(&paths, std::path::Path::new("/tmp"))
+            .unwrap()
+            .unwrap();
+        let g = global();
+        let b = board();
+
+        assert_eq!(
+            tunnel_decision("accounts.google.com", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Tunnel
+        );
+        assert_eq!(
+            tunnel_decision("api2.cursor.sh", &b, &g, Some(&rules)).unwrap(),
+            TunnelDecision::Direct
         );
     }
 

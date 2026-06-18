@@ -264,6 +264,11 @@ enum ProxyWireMode {
   PROXY_WIRE_MODE_SOCKS5 = 5;
 }
 
+enum ProxyTransport {
+  PROXY_TRANSPORT_TCP = 0;
+  PROXY_TRANSPORT_UDP = 1;
+}
+
 message ProxyOpen {
   string host = 1;
   uint32 port = 2;
@@ -278,6 +283,8 @@ message ProxyOpen {
   optional int32 tunnel_priority = 7;
   // When true (and server has QUIC data-plane), use QUIC for bytes instead of gRPC frames after OpenResult.
   optional bool prefer_quic_data_plane = 8;
+  // TCP (default) or UDP relay for upstream; UDP uses length-prefixed datagram framing in `data` frames.
+  optional ProxyTransport transport = 9;
 }
 
 // --- Managed proxy sessions (control plane) ---
@@ -328,6 +335,8 @@ message CreateConnectionRequest {
   optional string ingress_config_json = 10;
   optional string ingress_tls_json = 11;
   optional uint32 ingress_template_version = 12;
+  // Optional vpn-client / Xray traffic rules (JSON object); stored in policy_json.client_settings.
+  optional string client_settings_json = 13;
 }
 
 message CreateConnectionResponse {
@@ -339,6 +348,12 @@ message CreateConnectionResponse {
   optional string subscription_token = 5;
   // Full subscription URL when server knows public base (control-api).
   optional string subscription_url = 6;
+  // Short public id for bootstrap URL (`https://bootstrap-host/{public_id}`).
+  optional string public_id = 7;
+  // Marketplace catalog slug for stealth traffic URLs.
+  optional string catalog_slug = 8;
+  // Base segment for catalog item_id (client appends random suffix per channel).
+  optional string catalog_item_base = 9;
 }
 
 message CloseConnectionRequest {
@@ -379,6 +394,8 @@ message UpdateProxySettingsRequest {
   optional string ingress_config_json = 9;
   optional string ingress_tls_json = 10;
   optional uint32 ingress_template_version = 11;
+  // Optional vpn-client / Xray traffic rules (JSON object); stored in policy_json.client_settings.
+  optional string client_settings_json = 12;
 }
 
 message UpdateProxySettingsResponse {

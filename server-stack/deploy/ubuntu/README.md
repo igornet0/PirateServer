@@ -145,4 +145,18 @@ tar tzf pirate-linux-aarch64-no-ui-*.tar.gz | grep lib/pirate/99-pirate-smb.sudo
 
 **Проверка на хосте после OTA:** `grep pirate-host-service /etc/sudoers.d/99-pirate-smb` (должно быть `NOPASSWD:SETENV:`) и `sudo -u pirate sudo -n PIRATE_SUDO_NOPASSWD_CHECK=1 /usr/local/lib/pirate/pirate-host-service.sh show-runtime minio` (без запроса пароля).
 
+### sing-box ingress (`sing_box_ingress`)
+
+Публичный VLESS/VMess ingress для Xray-клиентов (отдельно от gRPC Pirate VPN):
+
+1. **OTA server-stack** — в бандле должны быть `bin/ingress-manager`, `systemd/pirate-sing-box.service`, `lib/pirate/install-sing-box-ingress.sh`.
+2. **Pirate Client → Сервисы → sing-box ingress → Включить** — скачивает sing-box (linux amd64/arm64), создаёт `/etc/pirate-ingress.env`, генерирует `/etc/sing-box/config.json` из metadata DB.
+3. **Inbounds** — при create/update/revoke сессии с ingress control-api автоматически вызывает `pirate-host-service.sh reload sing_box_ingress` (если unit enabled).
+4. **Firewall** — откройте `ingress_listen_port` каждой сессии (порты из БД; после reload смотрите `ss -tlnp | grep sing-box` или подсказку `pirate-ingress-reload`, например `ufw allow 57740/tcp ufw allow 53764/tcp`).
+5. **Проверка:** `ss -tlnp | grep sing-box`, subscription URL, Xray-клиент с SNI из ingress TLS. Экспорт subscription/JSON для TLS ingress включает `allowInsecure` (self-signed по умолчанию; LE — см. `pirate-ingress-sync-certs.sh`).
+6. **Диагностика:** `sudo bash /usr/local/lib/pirate/pirate-ingress-doctor.sh` — статус unit, порты, ufw, внешний probe.
+7. **Happ / v2rayNG:** см. [docs/ru/vless-happ-client.md](../../../docs/ru/vless-happ-client.md) — subscription URL, не ручной JSON.
+
+Ручной reload: `sudo /usr/local/lib/pirate/pirate-host-service.sh reload sing_box_ingress`
+
 **Важно:** удаление СУБД через API вызывает сценарии `remove-*.sh` (`apt-get remove --purge`). Это может **безвозвратно удалить данные** на хосте. Используйте на тестовых машинах или после резервного копирования.

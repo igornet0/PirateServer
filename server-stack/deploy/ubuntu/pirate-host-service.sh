@@ -43,6 +43,7 @@ install)
     systemctl daemon-reload
     systemctl enable --now pirate-stack-tun-api.service
     ;;
+  sing_box_ingress) bash "$DIR/install-sing-box-ingress.sh" ;;
   cifs_utils)
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
@@ -67,6 +68,7 @@ remove)
   stack_tun_api)
     systemctl disable --now pirate-stack-tun-api.service 2>/dev/null || true
     ;;
+  sing_box_ingress) bash "$DIR/remove-sing-box-ingress.sh" ;;
   cifs_utils) bash "$DIR/remove-cifs-utils.sh" ;;
   *) die "unknown id: $ID" ;;
   esac
@@ -107,9 +109,19 @@ restart)
   case "$ID" in
   minio) systemctl restart pirate-minio ;;
   meilisearch) systemctl restart pirate-meilisearch ;;
+  sing_box_ingress)
+    bash "$DIR/pirate-ingress-reload.sh"
+    systemctl reload-or-restart pirate-sing-box.service
+    ;;
   *) die "restart not supported for: $ID" ;;
   esac
   echo "restarted: $ID"
   ;;
-*) die "usage: $0 install|remove|show-runtime|apply-runtime|restart <id>" ;;
+reload)
+  case "$ID" in
+  sing_box_ingress) bash "$DIR/pirate-ingress-reload.sh" ;;
+  *) die "reload not supported for: $ID" ;;
+  esac
+  ;;
+*) die "usage: $0 install|remove|show-runtime|apply-runtime|restart|reload <id>" ;;
 esac

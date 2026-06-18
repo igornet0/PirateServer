@@ -2,8 +2,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { Dashboard } from "./Dashboard";
-import { I18nProvider } from "./i18n";
+import { I18nProvider, useI18n } from "./i18n";
 import "./index.css";
+import { TerminalWindowPage } from "./TerminalWindowPage";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -42,12 +43,28 @@ class ErrorBoundary extends React.Component<
   }
 }
 
+function TerminalWindowRoot({ sessionId }: { sessionId: string }) {
+  const { language } = useI18n();
+  const tr = (ruText: string, enText: string) => (language === "ru" ? ruText : enText);
+  return <TerminalWindowPage sessionId={sessionId} tr={tr} />;
+}
+
+function AppRoot() {
+  const params = new URLSearchParams(window.location.search);
+  const terminalSessionId = params.get("terminalSession")?.trim();
+
+  if (terminalSessionId) {
+    return <TerminalWindowRoot sessionId={terminalSessionId} />;
+  }
+  return <Dashboard />;
+}
+
 ReactDOM.createRoot(document.getElementById("app")!).render(
   <React.StrictMode>
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <I18nProvider>
-          <Dashboard />
+          <AppRoot />
         </I18nProvider>
       </QueryClientProvider>
     </ErrorBoundary>

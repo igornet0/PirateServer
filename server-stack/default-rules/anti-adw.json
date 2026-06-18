@@ -56,10 +56,7 @@
       "*.analytics.*",
       "*.banner.*"
     ],
-    "ips_block": [
-      "172.217.0.0/16",
-      "142.250.0.0/15"
-    ],
+    "ips_block": [],
     "notes": {
       "ips_warning": "IP ranges often belong to shared CDNs (Google, Amazon). Blocking may break legitimate content.",
       "recommended": "Prefer domain-based filtering over IP filtering."

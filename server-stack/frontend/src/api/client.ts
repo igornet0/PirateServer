@@ -1,5 +1,6 @@
 import { apiUrl } from "./api-base.js";
 import { deployFetch } from "./deploy-fetch.js";
+import { formatNetworkError } from "./format-network-error.js";
 import { redirectIfUnauthorized } from "../views/login.js";
 import type {
   ApiErrorBody,
@@ -33,6 +34,9 @@ import type {
   BootstrapHintsView,
   CreateProxySessionResponse,
   ProxySessionsPage,
+  VpnClientReleasesListView,
+  VpnClientReleaseRow,
+  VpnClientUploadSessionCreateResponse,
 } from "./types.js";
 import { ApiRequestError } from "./types.js";
 
@@ -92,6 +96,17 @@ function projectQuery(): string {
   return `?project=${p}`;
 }
 
+async function apiFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<Response> {
+  try {
+    return await deployFetch(input, init);
+  } catch (e) {
+    throw new ApiRequestError(formatNetworkError(e), 0, "network_error");
+  }
+}
+
 async function parseError(res: Response): Promise<never> {
   const text = await res.text();
   try {
@@ -113,7 +128,7 @@ async function parseError(res: Response): Promise<never> {
 }
 
 async function getJson<T>(path: string): Promise<T> {
-  const r = await deployFetch(apiUrl(path), { headers: baseHeaders() });
+  const r = await apiFetch(apiUrl(path), { headers: baseHeaders() });
   if (!r.ok) {
     if (redirectIfUnauthorized(r.status)) {
       await r.text().catch(() => {});
@@ -134,7 +149,7 @@ async function postJson<T>(path: string, body?: unknown): Promise<T> {
     "Content-Type": "application/json",
     ...baseHeaders(),
   };
-  const r = await deployFetch(apiUrl(path), {
+  const r = await apiFetch(apiUrl(path), {
     method: "POST",
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -154,7 +169,7 @@ async function patchJson<T>(path: string, body?: unknown): Promise<T> {
     "Content-Type": "application/json",
     ...baseHeaders(),
   };
-  const r = await deployFetch(apiUrl(path), {
+  const r = await apiFetch(apiUrl(path), {
     method: "PATCH",
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -170,7 +185,7 @@ async function patchJson<T>(path: string, body?: unknown): Promise<T> {
 }
 
 async function deleteJson(path: string): Promise<void> {
-  const r = await deployFetch(apiUrl(path), {
+  const r = await apiFetch(apiUrl(path), {
     method: "DELETE",
     headers: baseHeaders(),
   });
@@ -504,7 +519,7 @@ export async function putNginxConfig(content: string): Promise<NginxPutResponseV
       headers.Authorization = `Bearer ${nt}`;
     }
   }
-  const r = await deployFetch(apiUrl("/api/v1/nginx/config"), {
+  const r = await apiFetch(apiUrl("/api/v1/nginx/config"), {
     method: "PUT",
     headers,
     body: JSON.stringify({ content }),
@@ -517,4 +532,109 @@ export async function putNginxConfig(content: string): Promise<NginxPutResponseV
     await parseError(r);
   }
   return r.json() as Promise<NginxPutResponseView>;
+}
+
+export async function fetchVpnClientReleases(): Promise<VpnClientReleasesListView> {
+  return getJson<VpnClientReleasesListView>("/api/v1/vpn-client/releases");
+}
+
+export async function patchVpnClientMinVersion(minVersion: string): Promise<{ min_version: string }> {
+  const r = await apiFetch(apiUrl("/api/v1/vpn-client/release-policy"), {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      ...baseHeaders(),
+    },
+    body: JSON.stringify({ min_version: minVersion }),
+  });
+  if (!r.ok) {
+    if (redirectIfUnauthorized(r.status)) {
+      await r.text().catch(() => {});
+      throw new ApiRequestError("Unauthorized", 401);
+    }
+    await parseError(r);
+  }
+  return r.json() as Promise<{ min_version: string }>;
+}
+
+export async function publishVpnClientRelease(
+  id: number,
+  bumpMinVersion = true,
+): Promise<VpnClientReleaseRow> {
+  return postJson<VpnClientReleaseRow>(`/api/v1/vpn-client/releases/${id}/publish`, {
+    bump_min_version: bumpMinVersion,
+  });
+}
+
+export async function unpublishVpnClientRelease(id: number): Promise<VpnClientReleaseRow> {
+  return postJson<VpnClientReleaseRow>(`/api/v1/vpn-client/releases/${id}/unpublish`, {});
+}
+
+export async function deleteVpnClientRelease(id: number): Promise<void> {
+  await deleteJson(`/api/v1/vpn-client/releases/${id}`);
+}
+
+async function sha256Hex(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function artifactKindFromName(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".dmg")) return "dmg";
+  if (lower.endsWith(".zip")) return "zip";
+  return "tgz";
+}
+
+export async function uploadVpnClientReleaseArtifact(opts: {
+  file: File;
+  version: string;
+  platform: string;
+  arch: string;
+  notes?: string;
+  onProgress?: (received: number, total: number) => void;
+}): Promise<VpnClientReleaseRow> {
+  const fileSha256 = await sha256Hex(opts.file);
+  const session = await postJson<VpnClientUploadSessionCreateResponse>(
+    "/api/v1/vpn-client/releases/upload-sessions",
+    {
+      version: opts.version.trim(),
+      platform: opts.platform.trim(),
+      arch: opts.arch.trim(),
+      artifact_kind: artifactKindFromName(opts.file.name),
+      file_bytes: opts.file.size,
+      file_sha256: fileSha256,
+      notes: opts.notes?.trim() || undefined,
+    },
+  );
+  const chunkBytes = session.chunk_bytes;
+  let offset = 0;
+  while (offset < opts.file.size) {
+    const slice = opts.file.slice(offset, offset + chunkBytes);
+    const chunk = await slice.arrayBuffer();
+    const r = await apiFetch(
+      apiUrl(`/api/v1/vpn-client/releases/upload-sessions/${session.upload_id}/chunk?offset=${offset}`),
+      {
+        method: "PUT",
+        headers: {
+          ...baseHeaders(),
+          "Content-Type": "application/octet-stream",
+        },
+        body: chunk,
+      },
+    );
+    if (!r.ok) {
+      await parseError(r);
+    }
+    const out = (await r.json()) as { received_bytes: number };
+    offset = out.received_bytes;
+    opts.onProgress?.(offset, opts.file.size);
+  }
+  return postJson<VpnClientReleaseRow>(
+    `/api/v1/vpn-client/releases/upload-sessions/${session.upload_id}/complete`,
+    {},
+  );
 }

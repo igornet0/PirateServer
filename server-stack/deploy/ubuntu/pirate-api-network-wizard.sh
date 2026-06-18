@@ -212,6 +212,12 @@ if [[ -z "${GRPC_LINE// }" ]]; then
   echo "Добавлен DEPLOY_GRPC_PUBLIC_URL=http://${IP}:50051 (gRPC для pair / клиентов)."
 fi
 
+if [[ -x /usr/local/lib/pirate/pirate-ensure-cors-origins.sh ]]; then
+  /usr/local/lib/pirate/pirate-ensure-cors-origins.sh "$ENVF" || true
+elif [[ -x "$HERE/pirate-ensure-cors-origins.sh" ]]; then
+  "$HERE/pirate-ensure-cors-origins.sh" "$ENVF" || true
+fi
+
 echo "Перезапуск deploy-server и control-api…"
 pirate_restart_stack_services
 

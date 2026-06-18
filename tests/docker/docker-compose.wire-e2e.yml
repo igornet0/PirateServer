@@ -89,6 +89,7 @@ services:
       GRPC_ENDPOINT: http://deploy-server:50051
       CONTROL_API_DIRECT: http://control-api:8080
       XDG_CONFIG_HOME: /tmp/pirate-wire-e2e-config
+      PIRATE_PLAINTEXT_GRPC_HOSTS: deploy-server
     depends_on:
       control-api:
         condition: service_healthy

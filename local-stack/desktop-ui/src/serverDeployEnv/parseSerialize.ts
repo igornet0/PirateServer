@@ -27,12 +27,53 @@ function stripInlineComment(val: string): string {
   return val;
 }
 
+/** Unescape systemd/dotenv sequences inside double-quoted values. */
+function unescapeDoubleQuoted(inner: string): string {
+  let out = "";
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (c !== "\\") {
+      out += c;
+      continue;
+    }
+    const next = inner[++i];
+    if (next === undefined) {
+      out += "\\";
+      break;
+    }
+    switch (next) {
+      case "n":
+        out += "\n";
+        break;
+      case "r":
+        out += "\r";
+        break;
+      case "t":
+        out += "\t";
+        break;
+      case "\\":
+        out += "\\";
+        break;
+      case '"':
+        out += '"';
+        break;
+      default:
+        out += next;
+        break;
+    }
+  }
+  return out;
+}
+
 function unquote(val: string): string {
   if (val.length >= 2) {
     const a = val[0];
     const b = val[val.length - 1];
-    if ((a === '"' && b === '"') || (a === "'" && b === "'")) {
-      return val.slice(1, -1).replace(/\\n/g, "\n");
+    if (a === '"' && b === '"') {
+      return unescapeDoubleQuoted(val.slice(1, -1));
+    }
+    if (a === "'" && b === "'") {
+      return val.slice(1, -1);
     }
   }
   return val;
@@ -50,6 +91,10 @@ export function boolToEnv(b: boolean): string {
 /** Экранирование значения в строке .env */
 export function escapeEnvValue(v: string): string {
   if (v === "") return '""';
+  // JSON-like values: single quotes need no escaping in systemd EnvironmentFile.
+  if (v.includes('"') && !v.includes("'")) {
+    return `'${v}'`;
+  }
   if (/[\s#"'\\]/.test(v) || v.includes("\n")) {
     const escaped = v.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
     return `"${escaped}"`;

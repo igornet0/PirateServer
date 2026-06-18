@@ -3,24 +3,11 @@
 use deploy_core::host_service_requirements::required_host_service_ids;
 use deploy_core::pirate_project::PirateManifest;
 use serde::Deserialize;
-use serde::Serialize;
+
+pub use deploy_client::HostServicesCompatSummary;
 
 use crate::connection::load_control_api_base;
 use crate::control_api::{control_api_fetch_host_services_json, control_api_session_active};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostServicesCompatSummary {
-    /// `none` | `skipped` | `checked` | `error`
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skip_reason: Option<String>,
-    pub required_host_service_ids: Vec<String>,
-    pub missing_host_service_ids: Vec<String>,
-    pub satisfied_host_service_ids: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dispatch_script_present: Option<bool>,
-}
 
 #[derive(Debug, Deserialize)]
 struct HostServiceRowDto {

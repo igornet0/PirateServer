@@ -1,0 +1,171 @@
+# Генерируется install.sh при наличии TLS-сертификата Let's Encrypt.
+# __pirate_SERVER_NAMES__ — server_name; __pirate_PRIMARY_DOMAIN__ — каталог /etc/letsencrypt/live/<domain>/.
+
+# --- HTTP: редирект домена на HTTPS ---
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __pirate_SERVER_NAMES__;
+
+    return 301 https://$host$request_uri;
+}
+
+# --- HTTP: доступ по IP / без совпадения Host ---
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    client_max_body_size 0;
+    client_body_timeout 3600s;
+
+    root /var/lib/pirate/ui/dist;
+    index index.html;
+
+    location = /login {
+        try_files /login.html =404;
+    }
+
+    location ~ "^/([A-Za-z0-9_-]{6,16})$" {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:8080/api/v1/public/bootstrap/$1;
+    }
+
+    # Admin desktop pair / deploy-server gRPC (DEPLOY_GRPC_PUBLIC_URL=https://host, no port).
+    location ~ ^/deploy\.DeployService/ {
+        grpc_pass grpc://pirate_grpc_h2c;
+        grpc_read_timeout 24h;
+        grpc_send_timeout 24h;
+        grpc_set_header Host $host;
+        grpc_set_header X-Real-IP $remote_addr;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location ~ ^/catalog/([^/]+)/([^/]+)$ {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:8080/api/v1/public/catalog/$1/$2;
+    }
+
+    # Strip /catalog/{slug}/{item}/ prefix; named upstream cannot use grpc://name/$uri (nginx parses as invalid host).
+    location ~ ^/catalog/[^/]+/[^/]+/(.+)$ {
+        rewrite ^/catalog/[^/]+/[^/]+/(.*)$ /$1 break;
+        grpc_pass grpc://pirate_grpc_h2c;
+        grpc_read_timeout 24h;
+        grpc_send_timeout 24h;
+        grpc_set_header Host $host;
+        grpc_set_header X-Real-IP $remote_addr;
+    }
+
+    location ~ ^/api/.*/ws$ {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 86400s;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /api/ {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /health {
+        proxy_pass http://127.0.0.1:8080/health;
+    }
+}
+
+# --- HTTPS: UI + control-api ---
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name __pirate_SERVER_NAMES__;
+
+    ssl_certificate /etc/letsencrypt/live/__pirate_PRIMARY_DOMAIN__/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/__pirate_PRIMARY_DOMAIN__/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    client_max_body_size 0;
+    client_body_timeout 3600s;
+
+    root /var/lib/pirate/ui/dist;
+    index index.html;
+
+    location = /login {
+        try_files /login.html =404;
+    }
+
+    location ~ "^/([A-Za-z0-9_-]{6,16})$" {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:8080/api/v1/public/bootstrap/$1;
+    }
+
+    # Admin desktop pair / deploy-server gRPC (DEPLOY_GRPC_PUBLIC_URL=https://host, no port).
+    location ~ ^/deploy\.DeployService/ {
+        grpc_pass grpc://pirate_grpc_h2c;
+        grpc_read_timeout 24h;
+        grpc_send_timeout 24h;
+        grpc_set_header Host $host;
+        grpc_set_header X-Real-IP $remote_addr;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location ~ ^/catalog/([^/]+)/([^/]+)$ {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:8080/api/v1/public/catalog/$1/$2;
+    }
+
+    # Strip /catalog/{slug}/{item}/ prefix; named upstream cannot use grpc://name/$uri (nginx parses as invalid host).
+    location ~ ^/catalog/[^/]+/[^/]+/(.+)$ {
+        rewrite ^/catalog/[^/]+/[^/]+/(.*)$ /$1 break;
+        grpc_pass grpc://pirate_grpc_h2c;
+        grpc_read_timeout 24h;
+        grpc_send_timeout 24h;
+        grpc_set_header Host $host;
+        grpc_set_header X-Real-IP $remote_addr;
+    }
+
+    location ~ ^/api/.*/ws$ {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 86400s;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /api/ {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location /health {
+        proxy_pass http://127.0.0.1:8080/health;
+    }
+}

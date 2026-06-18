@@ -2,7 +2,8 @@
 # Usage: `make` or `make help`
 
 .PHONY: help all build build-release check test test-unit test-e2e test-anti-ddos protocol-bench redis-tunnel-docker protocol-load protocol-fuzz protocol-soak protocol-abuse clippy fmt clean \
-	client client-release pirate pirate-release server server-release control-api control-api-release \
+	client client-release pirate pirate-release pirate-vpn pirate-vpn-release \
+	server server-release control-api control-api-release \
 	local-agent local-agent-release \
 	rust rust-release frontend frontend-install ui \
 	desktop-ui deploy-dashboard-dev deploy-dashboard-build \
@@ -11,6 +12,13 @@
 	dist-linux dist-macos dist-macos-dmg dist-dmg-macos dist-windows dist-windows-msi \
 	dist-only-windows dist-only-client-windows-msi dist-only-linux dist-only-macos dist-only-macos-dmg \
 	dist-client-all dist-client-linux dist-client-macos dist-client-macos-dmg dist-client-windows dist-client-windows-msi \
+	dist-vpn-linux dist-vpn-macos dist-vpn-macos-dmg dist-vpn-windows dist-vpn-all \
+	pirate-vpn-ui-dev build-vpn-ui pirate-vpn-ui-release pirate-vpn-ui-bundle \
+	dist-vpn-ui-macos dist-vpn-ui-macos-dmg dist-vpn-ui-linux dist-vpn-ui-windows dist-vpn-ui-all \
+	fetch-libbox pirate-vpn-ui-ios-init pirate-vpn-ui-android-init \
+	pirate-vpn-ui-ios-dev pirate-vpn-ui-android-dev \
+	pirate-vpn-ui-ios-build pirate-vpn-ui-android-build \
+	dist-vpn-ui-ios dist-vpn-ui-android dist-vpn-ui-mobile-all \
 	dist-desktop-linux dist-desktop-macos dist-desktop-macos-dmg dist-desktop-windows \
 	install install-release dist-server \
 	bootstrap bootstrap-phase6 e2e local-e2e docker-client-help build-desktop-ui \
@@ -46,6 +54,8 @@ help:
 	@echo "  make server-release - deploy-server only (release)"
 	@echo "  make client-release - CLI 'client' only (release)"
 	@echo "  make pirate-release - CLI 'pirate' only (release; auth/board)"
+	@echo "  make pirate-vpn       - VPN CLI 'pirate-vpn' only (debug)"
+	@echo "  make pirate-vpn-release - VPN CLI 'pirate-vpn' only (release)"
 	@echo "  make control-api-release - control-api only (release)"
 	@echo "  make build-stack-release - server + client + control-api (release, no npm)"
 
@@ -69,6 +79,31 @@ help:
 	@echo "  make dist-client-windows [ARCH=amd64|arm64] [UI_BUILD=1]      - Windows bundle (pirate-client-windows-<ARCH>-<VERSION>-<date>.zip)"
 	@echo "  make dist-client-windows-msi [ARCH=amd64|arm64] [UI_BUILD=1]  - Windows: WiX MSI (.msi); macOS/Linux: NSIS cross → *-nsis.zip (clang + cargo-xwin + makensis)"
 	@echo "  note: UI_BUILD=0 — без статики дашборда, архив с .bundle-no-ui (установка UI недоступна)"
+	@echo "Bundles:\n -VPN client (terminal-only, pirate-vpn):"
+	@echo "  make dist-vpn-linux [ARCH=amd64|arm64]                         - Linux tar.gz (pirate-vpn-linux-<ARCH>-<VERSION>-<date>.tar.gz)"
+	@echo "  make dist-vpn-macos [ARCH=amd64|arm64]                         - macOS tar.gz (pirate-vpn-macos-<ARCH>-<VERSION>-<date>.tar.gz)"
+	@echo "  make dist-vpn-macos-dmg [ARCH=amd64|arm64]                   - macOS DMG (pirate-vpn-macos-<ARCH>-<VERSION>-<date>.dmg)"
+	@echo "  make dist-vpn-windows [ARCH=amd64|arm64]                     - Windows zip (pirate-vpn-windows-<ARCH>-<VERSION>-<date>.zip)"
+	@echo "  make dist-vpn-all                                              - all VPN bundles (linux+macos+windows × amd64+arm64)"
+	@echo "Bundles:\n -PirateVPN UI (Tauri app, local-stack/vpn-ui):"
+	@echo "  make pirate-vpn-ui-dev                                         - Tauri dev (vite + cargo debug)"
+	@echo "  make pirate-vpn-ui-bundle                                      - Tauri release bundle (current host)"
+	@echo "  make dist-vpn-ui-macos [ARCH=amd64|arm64]                      - macOS .app tar.gz"
+	@echo "  make dist-vpn-ui-macos-dmg [ARCH=amd64|arm64]                  - macOS DMG"
+	@echo "  make dist-vpn-ui-linux [ARCH=amd64|arm64]                      - Linux .deb tar.gz"
+	@echo "  make dist-vpn-ui-windows [ARCH=amd64|arm64]                    - Windows NSIS zip"
+	@echo "  make dist-vpn-ui-all                                           - all PirateVPN UI bundles"
+	@echo "Mobile PirateVPN UI (local-stack/vpn-ui):"
+	@echo "  make fetch-libbox [LIBBOX_VERSION=1.13.13]                     - build/stage sing-box libbox for mobile"
+	@echo "  make pirate-vpn-ui-ios-init                                    - tauri ios init (once)"
+	@echo "  make pirate-vpn-ui-android-init                                - tauri android init (once)"
+	@echo "  make pirate-vpn-ui-ios-dev                                       - iOS dev on device/simulator"
+	@echo "  make pirate-vpn-ui-android-dev                                   - Android dev (debug APK)"
+	@echo "  make pirate-vpn-ui-ios-build                                     - iOS release build"
+	@echo "  make pirate-vpn-ui-android-build                                 - Android release APK"
+	@echo "  make dist-vpn-ui-ios                                             - iOS IPA (or .app tar.gz fallback)"
+	@echo "  make dist-vpn-ui-android                                         - Android release APK in dist/"
+	@echo "  make dist-vpn-ui-mobile-all                                      - iOS + Android dist artifacts"
 	@echo "Bundles:\n -Deploy dashboard desktop (server-stack/desktop-ui Tauri):"
 	@echo "  make dist-desktop-linux [ARCH=amd64|arm64] [UI_BUILD=1]       - Linux (deploy-dashboard-desktop-linux-<ARCH>-<VERSION>-<date>.tar.gz; .deb inside; host: Linux or macOS+Docker)"
 	@echo "  make dist-desktop-macos [ARCH=amd64|arm64] [UI_BUILD=1]       - macOS app tarball (deploy-dashboard-desktop-macos-<ARCH>-<VERSION>-<date>.tar.gz; host: macOS)"
@@ -82,7 +117,7 @@ help:
 	@echo "    SKIP_DIST_BUILD=1 — reuse existing dist/pirate-linux-aarch64-*.tar.gz"
 	@echo ""
 	@echo "Single crates (debug):"
-	@echo "  make server | client | pirate | control-api | local-agent"
+	@echo "  make server | client | pirate | pirate-vpn | control-api | local-agent"
 	@echo "  make pirate-desktop - Tauri binary pirate-client (Vite build + cargo debug)"
 	@echo "  make pirate-desktop-bundle - Tauri bundle/installer (npm run tauri:build)"
 	@echo ""
@@ -192,6 +227,12 @@ client-release:
 
 pirate-release:
 	$(CARGO) build -p deploy-client --bin pirate --release $(CARGO_TARGET)
+
+pirate-vpn:
+	$(CARGO) build -p vpn-client --bin pirate-vpn $(CARGO_TARGET)
+
+pirate-vpn-release:
+	$(CARGO) build -p vpn-client --bin pirate-vpn --release $(CARGO_TARGET)
 
 control-api-release:
 	$(CARGO) build -p control-api --release $(CARGO_TARGET)
@@ -433,6 +474,102 @@ dist-client-all:
 	$(MAKE) dist-only-client-windows-msi
 
 dist-client: dist-client-all
+
+dist-vpn-linux:
+	@chmod +x scripts/build-vpn-client-dist.sh scripts/read-version.sh
+	ARCH=$(ARCH) ./scripts/build-vpn-client-dist.sh linux-tgz
+
+dist-vpn-macos:
+	@chmod +x scripts/build-vpn-client-dist.sh scripts/read-version.sh
+	ARCH=$(ARCH) ./scripts/build-vpn-client-dist.sh macos-tgz
+
+dist-vpn-macos-dmg:
+	@chmod +x scripts/build-vpn-client-dist.sh scripts/read-version.sh
+	ARCH=$(ARCH) ./scripts/build-vpn-client-dist.sh macos-dmg
+
+dist-vpn-windows:
+	@chmod +x scripts/build-vpn-client-dist.sh scripts/read-version.sh
+	ARCH=$(ARCH) ./scripts/build-vpn-client-dist.sh windows-zip
+
+dist-vpn-all:
+	$(MAKE) ARCH=amd64 dist-vpn-linux
+	$(MAKE) ARCH=arm64 dist-vpn-linux
+	$(MAKE) ARCH=amd64 dist-vpn-macos
+	$(MAKE) ARCH=arm64 dist-vpn-macos
+	$(MAKE) ARCH=amd64 dist-vpn-windows
+	$(MAKE) ARCH=arm64 dist-vpn-windows
+
+build-vpn-ui:
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run build
+
+pirate-vpn-ui-dev:
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run tauri:dev
+
+pirate-vpn-ui-release: build-vpn-ui
+	$(CARGO) build -p pirate-vpn-ui --release $(CARGO_TARGET)
+
+pirate-vpn-ui-bundle:
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run tauri:build
+
+dist-vpn-ui-macos:
+	@chmod +x scripts/build-vpn-ui-dist.sh scripts/read-version.sh scripts/fetch-sing-box.sh
+	ARCH=$(ARCH) ./scripts/build-vpn-ui-dist.sh macos-tgz
+
+dist-vpn-ui-macos-dmg:
+	@chmod +x scripts/build-vpn-ui-dist.sh scripts/read-version.sh scripts/fetch-sing-box.sh
+	ARCH=$(ARCH) ./scripts/build-vpn-ui-dist.sh macos-dmg
+
+dist-vpn-ui-linux:
+	@chmod +x scripts/build-vpn-ui-dist.sh scripts/read-version.sh scripts/fetch-sing-box.sh
+	ARCH=$(ARCH) ./scripts/build-vpn-ui-dist.sh linux-tgz
+
+dist-vpn-ui-windows:
+	@chmod +x scripts/build-vpn-ui-dist.sh scripts/read-version.sh scripts/fetch-sing-box.sh
+	ARCH=$(ARCH) ./scripts/build-vpn-ui-dist.sh windows-zip
+
+dist-vpn-ui-all:
+	$(MAKE) ARCH=amd64 dist-vpn-ui-linux
+	$(MAKE) ARCH=arm64 dist-vpn-ui-linux
+	$(MAKE) ARCH=amd64 dist-vpn-ui-macos
+	$(MAKE) ARCH=arm64 dist-vpn-ui-macos
+	$(MAKE) ARCH=amd64 dist-vpn-ui-windows
+	$(MAKE) ARCH=arm64 dist-vpn-ui-windows
+
+LIBBOX_VERSION ?= 1.13.13
+
+fetch-libbox:
+	@chmod +x scripts/fetch-libbox.sh
+	LIBBOX_VERSION=$(LIBBOX_VERSION) ./scripts/fetch-libbox.sh all
+
+pirate-vpn-ui-ios-init:
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run tauri:ios:init
+
+pirate-vpn-ui-android-init:
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run tauri:android:init
+
+pirate-vpn-ui-ios-dev: fetch-libbox
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run tauri:ios:dev
+
+pirate-vpn-ui-android-dev: fetch-libbox
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run tauri:android:dev
+
+pirate-vpn-ui-ios-build: fetch-libbox
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run tauri:ios:build
+
+pirate-vpn-ui-android-build: fetch-libbox
+	cd local-stack/vpn-ui && $(NPM) install && $(NPM) run tauri:android:build
+
+dist-vpn-ui-ios:
+	@chmod +x scripts/build-vpn-ui-dist.sh scripts/fetch-libbox.sh scripts/read-version.sh
+	./scripts/build-vpn-ui-dist.sh ios-ipa
+
+dist-vpn-ui-android:
+	@chmod +x scripts/build-vpn-ui-dist.sh scripts/fetch-libbox.sh scripts/read-version.sh
+	./scripts/build-vpn-ui-dist.sh android-apk
+
+dist-vpn-ui-mobile-all:
+	$(MAKE) dist-vpn-ui-ios
+	$(MAKE) dist-vpn-ui-android
 
 dist-all: 
 	$(MAKE) dist-server-all

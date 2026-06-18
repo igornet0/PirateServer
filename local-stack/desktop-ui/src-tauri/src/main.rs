@@ -725,6 +725,11 @@ fn set_control_api_base(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn reset_control_api_base_auto() -> Result<(), String> {
+    pirate_desktop::reset_control_api_base_auto()
+}
+
+#[tauri::command]
 fn mark_control_api_recent_restart(seconds: Option<i64>) -> Result<(), String> {
     pirate_desktop::mark_control_api_recent_restart(seconds.unwrap_or(90))
 }
@@ -1070,8 +1075,18 @@ fn control_api_session_active() -> bool {
 }
 
 #[tauri::command]
+fn control_api_session_active_for_base(base_url: String) -> bool {
+    pirate_desktop::control_api_session_active_for_base(&base_url)
+}
+
+#[tauri::command]
 fn control_api_bearer_token() -> Result<String, String> {
     pirate_desktop::control_api_bearer_token()
+}
+
+#[tauri::command]
+fn control_api_bearer_token_for_base(base_url: String) -> Result<String, String> {
+    pirate_desktop::control_api_bearer_token_for_base(&base_url)
 }
 
 #[tauri::command]
@@ -1106,8 +1121,10 @@ fn control_api_put_app_env(project_id: String, content: String) -> Result<(), St
 }
 
 #[tauri::command]
-fn control_api_fetch_host_deploy_env_json() -> Result<String, String> {
-    pirate_desktop::control_api_fetch_host_deploy_env_json()
+async fn control_api_fetch_host_deploy_env_json() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(pirate_desktop::control_api_fetch_host_deploy_env_json)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1116,8 +1133,12 @@ fn control_api_put_host_deploy_env(content: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn control_api_fetch_host_deploy_env_template_json() -> Result<String, String> {
-    pirate_desktop::control_api_fetch_host_deploy_env_template_json()
+async fn control_api_fetch_host_deploy_env_template_json() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(
+        pirate_desktop::control_api_fetch_host_deploy_env_template_json,
+    )
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1858,12 +1879,63 @@ fn control_api_storage_upload_file(
     pirate_desktop::control_api_storage_upload_file(&remote_path, &local_file)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageUploadBatchItem {
+    remote_path: String,
+    local_file: String,
+}
+
+#[tauri::command]
+async fn control_api_storage_upload_batch(
+    app: tauri::AppHandle,
+    items: Vec<StorageUploadBatchItem>,
+) -> Result<(), String> {
+    let pairs: Vec<(String, String)> = items
+        .into_iter()
+        .map(|i| (i.remote_path, i.local_file))
+        .collect();
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::control_api_storage_upload_batch_with_progress(&pairs, |ev| {
+            let _ = app2.emit("storage-upload-progress", &ev);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn storage_upload_cancel() {
+    pirate_desktop::storage_upload_cancel();
+}
+
 #[tauri::command]
 fn control_api_storage_download_file(
     remote_path: String,
     local_path: String,
 ) -> Result<(), String> {
     pirate_desktop::control_api_storage_download_file(&remote_path, &local_path)
+}
+
+#[tauri::command]
+async fn control_api_storage_download_with_progress(
+    app: tauri::AppHandle,
+    remote_path: String,
+    local_path: String,
+) -> Result<(), String> {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::control_api_storage_download_file_with_progress(
+            &remote_path,
+            &local_path,
+            &mut |ev| {
+                let _ = app2.emit("storage-download-progress", &ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1909,6 +1981,48 @@ fn pick_files_for_storage_upload() -> Result<Option<Vec<String>>, String> {
             .map(|p| p.to_string_lossy().to_string())
             .collect()
     }))
+}
+
+#[tauri::command]
+fn filter_local_files(paths: Vec<String>) -> Result<Vec<String>, String> {
+    Ok(paths
+        .into_iter()
+        .filter(|p| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false))
+        .collect())
+}
+
+#[tauri::command]
+fn terminal_popout_request_sync(app: tauri::AppHandle, session_id: String) -> Result<(), String> {
+    use tauri::Emitter;
+    app.emit_to(
+        "main",
+        "terminal-popout-sync",
+        serde_json::json!({ "sessionId": session_id }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn terminal_popout_notify_close(app: tauri::AppHandle, session_id: String) -> Result<(), String> {
+    use tauri::Emitter;
+    app.emit_to(
+        "main",
+        "terminal-popout-close",
+        serde_json::json!({ "sessionId": session_id }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn terminal_popout_emit(
+    app: tauri::AppHandle,
+    target_label: String,
+    event: String,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    use tauri::Emitter;
+    app.emit_to(&target_label, &event, payload)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2126,18 +2240,27 @@ fn host_agent_reboot_json(
 }
 
 #[tauri::command]
-fn host_agent_upload_server_stack_cmd(
+async fn host_agent_upload_server_stack_cmd(
+    app: tauri::AppHandle,
     base_url: String,
     token: String,
     path: String,
     version: String,
 ) -> Result<String, String> {
-    pirate_desktop::host_agent_upload_server_stack(
-        &base_url,
-        &token,
-        std::path::Path::new(&path),
-        &version,
-    )
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::host_agent_upload_server_stack_with_progress(
+            &base_url,
+            &token,
+            std::path::Path::new(&path),
+            &version,
+            |sent, total| {
+                let _ = app2.emit("host_agent_upload_progress", serde_json::json!({ "sent": sent, "total": total }));
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2185,8 +2308,169 @@ fn set_display_stream_prefs(allow_receive: bool, allow_send: bool) -> Result<(),
 }
 
 #[tauri::command]
-fn internet_proxy_start(listen: Option<String>) -> Result<(), String> {
-    pirate_desktop::internet_proxy_start(listen)
+fn show_identity_pubkey() -> Result<String, String> {
+    pirate_desktop::show_identity_pubkey_b64()
+}
+
+#[tauri::command]
+async fn control_api_fetch_proxy_sessions_json(
+    project_id: String,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    revoked: Option<bool>,
+) -> Result<String, String> {
+    let pid = project_id;
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::control_api_fetch_proxy_sessions_json(&pid, limit, offset, revoked)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn control_api_create_proxy_session_json(
+    project_id: String,
+    body_json: String,
+) -> Result<String, String> {
+    let pid = project_id;
+    let body = body_json;
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::control_api_create_proxy_session_json(&pid, &body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn control_api_revoke_proxy_session_json(
+    project_id: String,
+    session_id: String,
+) -> Result<String, String> {
+    let pid = project_id;
+    let sid = session_id;
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::control_api_revoke_proxy_session_json(&pid, &sid)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn control_api_patch_proxy_session_json(
+    project_id: String,
+    session_id: String,
+    body_json: String,
+) -> Result<String, String> {
+    let pid = project_id;
+    let sid = session_id;
+    let body = body_json;
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::control_api_patch_proxy_session_json(&pid, &sid, &body)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn control_api_fetch_bootstrap_hints_json() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(pirate_desktop::control_api_fetch_bootstrap_hints_json)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn control_api_fetch_proxy_session_ingress_export_json(
+    project_id: String,
+    session_id: String,
+) -> Result<String, String> {
+    let pid = project_id;
+    let sid = session_id;
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::control_api_fetch_proxy_session_ingress_export_json(&pid, &sid)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn control_api_apply_auth_vpn_bundle(bundle_json: String) -> Result<String, String> {
+    let bundle = bundle_json;
+    tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::control_api_apply_auth_vpn_bundle(&bundle)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn control_api_list_vpn_profiles_json() -> Result<String, String> {
+    pirate_desktop::control_api_list_vpn_profiles_json()
+}
+
+#[tauri::command]
+fn proxy_session_token_save(session_id: String, token: String) -> Result<(), String> {
+    pirate_desktop::proxy_session_token_save(&session_id, &token)
+}
+
+#[tauri::command]
+fn proxy_session_token_load(session_id: String) -> Result<Option<String>, String> {
+    pirate_desktop::proxy_session_token_load(&session_id)
+}
+
+#[tauri::command]
+fn proxy_session_subscription_save(session_id: String, subscription_json: String) -> Result<(), String> {
+    let sub: pirate_desktop::ProxySessionSubscription =
+        serde_json::from_str(&subscription_json).map_err(|e| e.to_string())?;
+    pirate_desktop::proxy_session_subscription_save(&session_id, &sub)
+}
+
+#[tauri::command]
+fn proxy_session_subscription_load(session_id: String) -> Result<Option<String>, String> {
+    Ok(
+        pirate_desktop::proxy_session_subscription_load(&session_id)?
+            .map(|s| serde_json::to_string(&s).unwrap_or_default()),
+    )
+}
+
+#[tauri::command]
+fn pick_and_read_json_file() -> Result<Option<String>, String> {
+    match rfd::FileDialog::new()
+        .add_filter("JSON", &["json"])
+        .pick_file()
+    {
+        Some(path) => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+fn write_clipboard_text(text: String) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .map_err(|e| e.to_string())?
+        .set_text(text)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_json_file_dialog(content: String, default_name: String) -> Result<bool, String> {
+    match rfd::FileDialog::new()
+        .set_file_name(&default_name)
+        .add_filter("JSON", &["json"])
+        .save_file()
+    {
+        Some(path) => {
+            std::fs::write(&path, content).map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+#[tauri::command]
+fn internet_proxy_start(listen: Option<String>, board_id: Option<String>) -> Result<(), String> {
+    pirate_desktop::internet_proxy_start(listen, board_id)
 }
 
 #[tauri::command]
@@ -2207,6 +2491,63 @@ fn internet_proxy_logs() -> Vec<pirate_desktop::ProxyTraceEntry> {
 #[tauri::command]
 fn internet_proxy_logs_clear() {
     pirate_desktop::internet_proxy_logs_clear();
+}
+
+#[tauri::command]
+fn internet_proxy_board_service_install_command() -> Result<String, String> {
+    pirate_desktop::internet_proxy_board_service_install_command()
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn install_pirate_board_service_macos() -> Result<String, String> {
+    let cmd = pirate_desktop::internet_proxy_board_service_install_command()?;
+    let cq = sh_single_quote(&cmd);
+    let runner = std::env::temp_dir().join(format!(
+        "pirate-board-service-install-{}.sh",
+        std::process::id()
+    ));
+    let body = format!(
+        "#!/bin/bash\n\
+set -e\n\
+CMD={cq}\n\
+for d in \"$HOME/Desktop/SystemServer/PirateServer\" \"$HOME/Developer/PirateServer\" \"$HOME/PirateServer\"; do\n\
+  if [[ -x \"$d/scripts/install-pirate-board-macos.sh\" ]]; then\n\
+    cd \"$d\"\n\
+    eval \"$CMD\"\n\
+    read -r -p \"Press Enter to close…\" _\n\
+    exit 0\n\
+  fi\n\
+done\n\
+echo \"PirateServer repo not found. From repo root run:\"\n\
+echo \"$CMD\"\n\
+read -r -p \"Press Enter to close…\" _\n",
+    );
+    std::fs::write(&runner, body.as_bytes()).map_err(|e| e.to_string())?;
+    chmod755_path(&runner)?;
+    let rp = applescript_string_escape(&runner.to_string_lossy());
+    let apple = format!(
+        "tell application id \"com.apple.Terminal\"\n\
+activate\n\
+do script (\"exec bash \" & quoted form of \"{rp}\")\n\
+end tell"
+    );
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &apple])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&runner);
+        let detail = format_osascript_output(&out);
+        return Err(format!("Could not open Terminal: {detail}"));
+    }
+    Ok("Opened Terminal to install pirate board LaunchDaemon (sudo password required).".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn install_pirate_board_service_macos() -> Result<String, String> {
+    Err("macOS LaunchDaemon install is only supported on macOS".into())
 }
 
 #[tauri::command]
@@ -2279,12 +2620,25 @@ fn project_cmd_placeholders(path: String, phases: Vec<String>) -> Result<String,
 }
 
 #[tauri::command]
-fn paas_project_build(
+fn server_host_cmd_defaults() -> Result<String, String> {
+    pirate_desktop::server_host_cmd_defaults_json()
+}
+
+#[tauri::command]
+async fn paas_project_build(
+    app: tauri::AppHandle,
     path: String,
     cmd_vars: Option<std::collections::HashMap<String, String>>,
 ) -> Result<String, String> {
     let vars = pirate_desktop::cmd_vars_map_from_json(cmd_vars);
-    let r = pirate_desktop::run_project_build(PathBuf::from(path), vars)?;
+    let app2 = app.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::run_project_build_with_progress(PathBuf::from(path), vars, |ev| {
+            let _ = app2.emit("paas-progress", &ev);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     serde_json::to_string(&r).map_err(|e| e.to_string())
 }
 
@@ -2313,7 +2667,8 @@ fn paas_apply_gen(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn paas_pipeline(
+async fn paas_pipeline(
+    app: tauri::AppHandle,
     path: String,
     do_init: bool,
     name: Option<String>,
@@ -2323,15 +2678,27 @@ fn paas_pipeline(
     cmd_vars: Option<std::collections::HashMap<String, String>>,
 ) -> Result<String, String> {
     let vars = pirate_desktop::cmd_vars_map_from_json(cmd_vars);
-    let r = pirate_desktop::run_pipeline(
-        PathBuf::from(path),
-        do_init,
-        name,
-        skip_test_local,
-        version,
-        chunk_size.unwrap_or(64 * 1024) as usize,
-        vars,
-    )?;
+    let app_paas = app.clone();
+    let app_deploy = app.clone();
+    let r = tauri::async_runtime::spawn_blocking(move || {
+        pirate_desktop::run_pipeline_with_progress(
+            PathBuf::from(path),
+            do_init,
+            name,
+            skip_test_local,
+            version,
+            chunk_size.unwrap_or(64 * 1024) as usize,
+            vars,
+            move |ev| {
+                let _ = app_paas.emit("paas-progress", &ev);
+            },
+            move |ev| {
+                let _ = app_deploy.emit("deploy-progress", &ev);
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     serde_json::to_string(&r).map_err(|e| e.to_string())
 }
 
@@ -2393,6 +2760,7 @@ fn main() {
             refresh_grpc_status,                             // refresh gRPC endpoint status
             get_control_api_base,                            // control-api base URL
             set_control_api_base,                            // set control-api base URL
+            reset_control_api_base_auto,                     // clear manual control-api base mode
             mark_control_api_recent_restart, // mark restart window for diagnostics/retry
             control_api_recent_restart_hint, // true while restart window is active
             get_active_project,              // active project ID
@@ -2426,7 +2794,9 @@ fn main() {
             control_api_health_probe, // quick GET /health probe
             control_api_logout,    // clear control-api JWT
             control_api_session_active, // JWT present and not expired (for UI)
+            control_api_session_active_for_base, // per-base JWT check
             control_api_bearer_token, // JWT for WebSocket access_token (host terminal)
+            control_api_bearer_token_for_base, // per-base JWT for host terminal
             control_api_fetch_status_json, // GET /api/v1/status (JWT)
             control_api_fetch_project_telemetry_json, // GET /api/v1/projects/telemetry (JWT)
             control_api_clear_project_runtime_log, // POST /api/v1/projects/telemetry/clear (JWT)
@@ -2517,13 +2887,20 @@ fn main() {
             control_api_storage_delete_folder,
             control_api_storage_rename,
             control_api_storage_upload_file,
+            control_api_storage_upload_batch,
+            storage_upload_cancel,
             control_api_storage_download_file,
+            control_api_storage_download_with_progress,
             control_api_storage_extract_json,
             control_api_storage_bind_sources_json,
             control_api_storage_bind_json,
             control_api_storage_unbind_json,
             pick_file_for_storage_upload,
             pick_files_for_storage_upload,
+            filter_local_files,
+            terminal_popout_request_sync,
+            terminal_popout_notify_close,
+            terminal_popout_emit,
             pick_save_path_for_storage_download,
             control_api_ensure_nginx, // POST /api/v1/nginx/ensure (JWT)
             control_api_fetch_nginx_sites_json, // GET /api/v1/nginx/sites (JWT)
@@ -2565,11 +2942,29 @@ fn main() {
             display_ingest_export_consumer_config, // display ingest export consumer config
             get_display_stream_prefs,              // get display stream prefs
             set_display_stream_prefs,              // set display stream prefs
+            show_identity_pubkey,                  // Ed25519 pubkey for VPN provisioning
+            control_api_fetch_proxy_sessions_json, // GET /api/v1/proxy-sessions (JWT)
+            control_api_create_proxy_session_json, // POST /api/v1/proxy-sessions (JWT)
+            control_api_patch_proxy_session_json, // PATCH /api/v1/proxy-sessions/:id (JWT)
+            control_api_revoke_proxy_session_json, // POST /api/v1/proxy-sessions/:id/revoke (JWT)
+            control_api_fetch_bootstrap_hints_json, // GET /api/v1/bootstrap-hints (JWT)
+            control_api_fetch_proxy_session_ingress_export_json, // GET /api/v1/proxy-sessions/:id/ingress-export (JWT)
+            control_api_apply_auth_vpn_bundle,     // local pirate auth-vpn bundle apply
+            control_api_list_vpn_profiles_json,    // list vpn-profiles.json
+            proxy_session_token_save,              // keychain: save session token
+            proxy_session_token_load,              // keychain: load session token
+            proxy_session_subscription_save,       // keychain: save session bundle metadata
+            proxy_session_subscription_load,       // keychain: load session bundle metadata
+            pick_and_read_json_file,               // pick JSON file and return contents
+            save_json_file_dialog,                 // save JSON to user-chosen path
+            write_clipboard_text,                  // native clipboard (VPN export copy)
             internet_proxy_start,                  // start internet proxy
             internet_proxy_stop,                   // stop internet proxy
             internet_proxy_status,                 // internet proxy status
             internet_proxy_logs,                   // internet proxy logs
             internet_proxy_logs_clear,             // internet proxy logs clear
+            internet_proxy_board_service_install_command, // board LaunchDaemon install cmd
+            install_pirate_board_service_macos,    // open Terminal → install board service (macOS)
             load_client_settings_json,             // load client settings
             save_client_settings_json,             // save client settings
             apply_default_rules_preset_cmd,        // apply default rules preset
@@ -2590,6 +2985,7 @@ fn main() {
             paas_init_project,                     // paas init project
             paas_scan_project,                     // paas scan project
             project_cmd_placeholders,              // ${VAR} placeholders in pirate.toml cmds
+            server_host_cmd_defaults,              // ${ARCH}/${OS} from deploy-server
             paas_project_build,                    // paas project build
             paas_project_test,                     // paas project test
             paas_test_local,                       // paas test local

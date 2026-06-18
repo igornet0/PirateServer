@@ -83,6 +83,12 @@ async fn print_remote_versions(endpoint: &str) -> Result<(), Box<dyn std::error:
     if let Some(s) = val.get("control_api").and_then(|v| v.as_str()) {
         println!("control_api={s}");
     }
+    if let Some(s) = val.get("os").and_then(|v| v.as_str()) {
+        println!("os={s}");
+    }
+    if let Some(s) = val.get("arch").and_then(|v| v.as_str()) {
+        println!("arch={s}");
+    }
 
     match val.get("dashboard_ui_bundled").and_then(|v| v.as_bool()) {
         Some(false) => println!("dashboard_ui=(not bundled)"),

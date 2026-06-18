@@ -27,6 +27,7 @@ pub const HOST_SERVICE_IDS: &[&str] = &[
     "minio",
     "meilisearch",
     "stack_tun_api",
+    "sing_box_ingress",
 ];
 
 pub fn host_service_id_allowed(id: &str) -> bool {
@@ -290,6 +291,19 @@ pub fn collect_host_services(
     };
     let st_run = systemctl_is_active("pirate-stack-tun-api");
 
+    let sb_bin = Path::new("/usr/local/bin/sing-box");
+    let im_bin = Path::new("/usr/local/bin/ingress-manager");
+    let sb_unit = Path::new("/etc/systemd/system/pirate-sing-box.service");
+    // sing-box binary is installed by host-service install; OTA only ships ingress-manager + unit.
+    let sb_ready = im_bin.is_file() && sb_unit.is_file();
+    let sb_enabled = sb_ready && systemctl_is_enabled("pirate-sing-box");
+    let sb_v = if sb_bin.is_file() {
+        cmd_stdout_trim("/usr/local/bin/sing-box", &["version"]).or_else(|| Some("present".into()))
+    } else {
+        None
+    };
+    let sb_run = systemctl_is_active("pirate-sing-box");
+
     let oracle_notes = Some(
         "Oracle Database is not installed via this stack; use Oracle XE, container images, or Instant Client. See install-oracle-notes.sh."
             .to_string(),
@@ -497,6 +511,37 @@ pub fn collect_host_services(
             }),
             runtime_configurable: false,
         },
+        HostServiceRow {
+            id: "sing_box_ingress".to_string(),
+            display_name: "sing-box ingress".to_string(),
+            category: "tunnel".to_string(),
+            installed: sb_enabled,
+            version: sb_v,
+            running: sb_run,
+            systemd_unit: Some("pirate-sing-box".to_string()),
+            actions: if sb_ready {
+                actions_for("sing_box_ingress", sb_enabled, dispatch_script_present, false)
+            } else {
+                "none".to_string()
+            },
+            notes: Some(if sb_ready {
+                "Public VLESS/VMess listeners from metadata DB. Install downloads sing-box (linux amd64/arm64), writes /etc/sing-box/config.json. Open firewall for session ports."
+                    .to_string()
+            } else {
+                let mut parts = vec![
+                    "No Enable button until OTA prerequisites exist: /usr/local/bin/ingress-manager and /etc/systemd/system/pirate-sing-box.service."
+                        .to_string(),
+                ];
+                if !im_bin.is_file() {
+                    parts.push("Missing: ingress-manager binary (upload server-stack OTA from Pirate Client).".to_string());
+                }
+                if !sb_unit.is_file() {
+                    parts.push("Missing: pirate-sing-box.service unit (re-run install.sh or OTA after updating bundle).".to_string());
+                }
+                parts.join(" ")
+            }),
+            runtime_configurable: false,
+        },
     ];
 
     if !dispatch_script_present {
@@ -572,6 +617,7 @@ fn allowed_install_env_key(id: &str, key: &str) -> bool {
                 | "PIRATE_EXPLORER_DB_HOST"
                 | "PIRATE_EXPLORER_DB_PORT"
         ),
+        "sing_box_ingress" => matches!(key, "PIRATE_SINGBOX_VERSION" | "INGRESS_LISTEN_ADDRESS"),
         _ => false,
     }
 }
@@ -786,6 +832,10 @@ fn runtime_config_id_supported(id: &str) -> bool {
     matches!(id, "minio" | "meilisearch")
 }
 
+fn host_service_restart_supported(id: &str) -> bool {
+    matches!(id, "minio" | "meilisearch" | "sing_box_ingress")
+}
+
 /// `sudo pirate-host-service.sh show-runtime <id>` → raw env file text.
 pub fn host_service_show_runtime_via_sudo(id: &str, script: &Path) -> Result<String, ControlError> {
     if !runtime_config_id_supported(id) {
@@ -885,9 +935,9 @@ pub fn host_service_apply_runtime_via_sudo(
 
 /// `systemctl restart` only (no file write).
 pub fn host_service_restart_runtime_via_sudo(id: &str, script: &Path) -> Result<HostServiceActionView, ControlError> {
-    if !runtime_config_id_supported(id) {
+    if !host_service_restart_supported(id) {
         return Err(ControlError::HostServiceOp(
-            "restart is only supported for minio and meilisearch".into(),
+            "restart is only supported for minio, meilisearch, and sing_box_ingress".into(),
         ));
     }
     if !host_service_id_allowed(id) {
@@ -922,6 +972,113 @@ pub fn host_service_restart_runtime_via_sudo(id: &str, script: &Path) -> Result<
     })
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Regenerate sing-box config when pirate-sing-box is active or enabled (after proxy session mutations).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IngressReloadOutcome {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skipped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+}
+
+impl IngressReloadOutcome {
+    fn skipped(reason: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            skipped: true,
+            message: Some(reason.into()),
+            ports: Vec::new(),
+        }
+    }
+
+    fn applied(ports: Vec<u16>) -> Self {
+        Self {
+            ok: true,
+            skipped: false,
+            message: None,
+            ports,
+        }
+    }
+
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            skipped: false,
+            message: Some(message.into()),
+            ports: Vec::new(),
+        }
+    }
+}
+
+fn pirate_singbox_should_reload() -> bool {
+    systemctl_is_active("pirate-sing-box") == Some(true) || systemctl_is_enabled("pirate-sing-box")
+}
+
+fn parse_ingress_reload_ports(stdout: &str) -> Vec<u16> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("pirate-ingress-reload: ingress listen ports: ") {
+            return rest
+                .split_whitespace()
+                .filter_map(|s| s.parse::<u16>().ok())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Regenerate sing-box config when pirate-sing-box is active or enabled.
+pub fn reload_singbox_ingress(script: &Path) -> IngressReloadOutcome {
+    if !pirate_singbox_should_reload() {
+        return IngressReloadOutcome::skipped(
+            "pirate-sing-box is not active or enabled; run: sudo systemctl enable --now pirate-sing-box",
+        );
+    }
+    if !script.is_file() {
+        return IngressReloadOutcome::failed(format!(
+            "dispatcher not found: {}",
+            script.display()
+        ));
+    }
+    let script_s = match script.to_str() {
+        Some(s) => s,
+        None => return IngressReloadOutcome::failed("invalid dispatcher path"),
+    };
+    let out = match Command::new("sudo")
+        .args(["-n", script_s, "reload", "sing_box_ingress"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return IngressReloadOutcome::failed(format!("sudo reload ingress: {e}{HOST_SERVICE_SUDOERS_HINT}"));
+        }
+    };
+    if !out.status.success() {
+        let merged = augment_host_service_sudo_error(&output_text(&out));
+        return IngressReloadOutcome::failed(format!("{merged}{HOST_SERVICE_SUDOERS_HINT}"));
+    }
+    let ports = parse_ingress_reload_ports(&output_text(&out));
+    IngressReloadOutcome::applied(ports)
+}
+
+/// Regenerate sing-box config when pirate-sing-box is enabled (best-effort; used after proxy session mutations).
+pub fn try_ingress_reload_if_enabled(script: &Path) -> Result<(), ControlError> {
+    match reload_singbox_ingress(script) {
+        IngressReloadOutcome { ok: true, .. } => Ok(()),
+        IngressReloadOutcome { skipped: true, .. } => Ok(()),
+        IngressReloadOutcome { message: Some(m), .. } => Err(ControlError::HostServiceOp(m)),
+        IngressReloadOutcome { ok: false, .. } => {
+            Err(ControlError::HostServiceOp("sing-box ingress reload failed".into()))
+        }
+    }
+}
+
 /// `GET` body for `HostServiceRuntimeConfigView`.
 pub fn collect_host_service_runtime_config(
     id: &str,
@@ -943,6 +1100,7 @@ mod tests {
         assert!(host_service_id_allowed("minio"));
         assert!(host_service_id_allowed("meilisearch"));
         assert!(host_service_id_allowed("stack_tun_api"));
+        assert!(host_service_id_allowed("sing_box_ingress"));
         assert!(!host_service_id_allowed("rm"));
     }
 
@@ -1014,5 +1172,12 @@ mod tests {
         let p = parse_host_service_env_file(&s);
         assert_eq!(p.get("A"), Some(&"b=c".to_string()));
         assert_eq!(p.get("X"), Some(&"y".to_string()));
+    }
+
+    #[test]
+    fn parse_ingress_reload_ports_from_script_output() {
+        let out = "pirate-ingress-sync-certs: done\npirate-ingress-reload: wrote /etc/sing-box/config.json\npirate-ingress-reload: ingress listen ports: 31673 48325\n";
+        assert_eq!(parse_ingress_reload_ports(out), vec![31673, 48325]);
+        assert!(parse_ingress_reload_ports("no ports line").is_empty());
     }
 }

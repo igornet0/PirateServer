@@ -1,6 +1,6 @@
 //! Managed proxy session: policy encoding, schedule checks, token hashing, limit checks.
 
-use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc, Weekday};
+use chrono::{DateTime, Datelike, NaiveTime, Utc, Weekday};
 use chrono_tz::Tz;
 use deploy_proto::deploy::ProxyConnectionPolicy;
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,9 @@ pub struct StoredPolicy {
     /// Max concurrent tunnels per session; `None` = use `DEPLOY_DEFAULT_MAX_DEVICES_PER_SESSION` on server.
     #[serde(default)]
     pub max_concurrent_devices_per_session: Option<u32>,
+    /// Optional client traffic rules (vpn-client bundles / Xray routing); not used for quota enforcement.
+    #[serde(default)]
+    pub client_settings: Option<serde_json::Value>,
 }
 
 impl StoredPolicy {
@@ -67,17 +70,18 @@ impl StoredPolicy {
             never_expires: p.never_expires.unwrap_or(false),
             limit_duration_by_active_time: p.limit_duration_by_active_time.unwrap_or(false),
             max_concurrent_devices_per_session: p.max_concurrent_devices_per_session,
+            client_settings: None,
         }
     }
 
-    /// Default when policy omits the field (`DEPLOY_DEFAULT_MAX_DEVICES_PER_SESSION`, default 10).
+    /// Default when policy omits the field (`DEPLOY_DEFAULT_MAX_DEVICES_PER_SESSION`, default 128).
     #[must_use]
     pub fn default_max_devices_per_session_from_env() -> u32 {
         std::env::var("DEPLOY_DEFAULT_MAX_DEVICES_PER_SESSION")
             .ok()
             .and_then(|s| s.parse().ok())
             .filter(|&n| n > 0)
-            .unwrap_or(10)
+            .unwrap_or(128)
     }
 
     /// Effective cap for Redis per-session tunnel limit. `0` = unlimited (no SCARD check).
@@ -149,17 +153,53 @@ pub fn parse_policy_json(s: &str) -> Result<StoredPolicy, Status> {
     serde_json::from_str(s).map_err(|e| Status::internal(format!("policy json: {e}")))
 }
 
+/// Merge optional `client_settings` JSON object into serialized policy (stored in `policy_json` column).
+pub fn merge_client_settings_into_policy_json(
+    policy_json: &str,
+    client_settings_json: Option<&str>,
+) -> Result<String, Status> {
+    let Some(raw) = client_settings_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(policy_json.to_string());
+    };
+    let cs: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| Status::invalid_argument(format!("client_settings_json: {e}")))?;
+    let mut v: serde_json::Value = serde_json::from_str(policy_json)
+        .map_err(|e| Status::internal(format!("policy json merge: {e}")))?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("client_settings".to_string(), cs);
+    } else {
+        return Err(Status::internal("policy json is not an object"));
+    }
+    serde_json::to_string(&v).map_err(|e| Status::internal(e.to_string()))
+}
+
 pub fn expires_at_from_policy(
     policy: &ProxyConnectionPolicy,
     now: DateTime<Utc>,
 ) -> DateTime<Utc> {
-    if policy.never_expires.unwrap_or(false) {
-        return now + Duration::days(36500);
-    }
-    match policy.max_session_duration_sec {
-        None | Some(0) => now + Duration::days(36500),
-        Some(sec) => now + Duration::seconds(sec as i64),
-    }
+    deploy_core::session_policy::expires_at_from_calendar_flags(
+        policy.never_expires.unwrap_or(false),
+        policy.limit_duration_by_active_time.unwrap_or(false),
+        policy.max_session_duration_sec,
+        now,
+    )
+}
+
+/// Calendar column blocks access only when policy uses wall-clock expiry.
+pub fn session_calendar_expired_stored(
+    policy: &StoredPolicy,
+    expires_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    deploy_core::session_policy::session_calendar_expired(
+        &deploy_core::session_policy::PolicyCalendarFlags {
+            never_expires: policy.never_expires,
+            limit_duration_by_active_time: policy.limit_duration_by_active_time,
+            max_session_duration_sec: policy.max_session_duration_sec,
+        },
+        expires_at,
+        now,
+    )
 }
 
 /// `-1` in API responses when the invitation has no calendar cap (`-1` / omitted max duration) or explicit `never_expires`.
@@ -281,6 +321,11 @@ pub fn max_duration_exceeded(
     (now - t0).num_seconds() > sec as i64
 }
 
+/// gRPC `permission_denied` when opening a managed tunnel with no remaining active-time budget.
+pub const ACTIVE_TIME_EXHAUSTED_OPEN: &str = "session active time budget exhausted";
+/// gRPC `resource_exhausted` / stream `Error` when an open tunnel hits the active-time budget.
+pub const ACTIVE_TIME_EXHAUSTED_TUNNEL: &str = "proxy session active time budget exhausted";
+
 /// Upper bound in milliseconds for cumulative active time when [`StoredPolicy::limit_duration_by_active_time`] is set and duration is positive.
 pub fn active_time_budget_ms_max(policy: &StoredPolicy) -> Option<u64> {
     if !policy.limit_duration_by_active_time {
@@ -300,6 +345,18 @@ pub fn active_time_budget_exceeded(
         return false;
     };
     active_ms_total.saturating_add(inflight_ms) >= budget
+}
+
+/// Returns the open-denied message when persisted active time already meets the budget.
+pub fn managed_open_active_time_denied(
+    policy: &StoredPolicy,
+    active_ms: u64,
+) -> Option<&'static str> {
+    if active_time_budget_exceeded(policy, active_ms, 0) {
+        Some(ACTIVE_TIME_EXHAUSTED_OPEN)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -330,6 +387,7 @@ mod tests {
             never_expires: false,
             limit_duration_by_active_time: false,
             max_concurrent_devices_per_session: None,
+            client_settings: None,
         }
     }
 
@@ -344,7 +402,20 @@ mod tests {
             never_expires: false,
             limit_duration_by_active_time: true,
             max_concurrent_devices_per_session: None,
+            client_settings: None,
         }
+    }
+
+    #[test]
+    fn merge_client_settings_stored_in_policy() {
+        let base = policy_json_from_proto(&ProxyConnectionPolicy::default()).unwrap();
+        let merged = merge_client_settings_into_policy_json(
+            &base,
+            Some(r#"{"traffic_rule_source":"bundles","default_rules":{"pass_json":"@ru-full"}}"#),
+        )
+        .unwrap();
+        let p: StoredPolicy = serde_json::from_str(&merged).unwrap();
+        assert!(p.client_settings.is_some());
     }
 
     #[test]
@@ -457,5 +528,65 @@ mod tests {
         let gaps = &[6_000];
         let acc = accum_ms_from_bump_gaps_ms(idle_ms, gaps);
         assert_eq!(acc, 0, "gap longer than idle adds nothing (same as server ActiveTracker)");
+    }
+
+    #[test]
+    fn open_denied_at_budget_with_expected_message() {
+        let p = policy_duration_10s_active_only();
+        assert_eq!(
+            managed_open_active_time_denied(&p, 10_000),
+            Some(ACTIVE_TIME_EXHAUSTED_OPEN)
+        );
+    }
+
+    #[test]
+    fn open_allowed_below_budget() {
+        let p = policy_duration_10s_active_only();
+        assert_eq!(managed_open_active_time_denied(&p, 9999), None);
+    }
+
+    #[test]
+    fn mid_tunnel_disconnect_condition_and_message() {
+        let p = policy_duration_10s_active_only();
+        let persisted = 9500u64;
+        let inflight = 500u64;
+        assert!(active_time_budget_exceeded(&p, persisted, inflight));
+        assert_eq!(ACTIVE_TIME_EXHAUSTED_TUNNEL, "proxy session active time budget exhausted");
+    }
+
+    #[test]
+    fn calendar_expired_never_expires_ignores_stale_column() {
+        let p = StoredPolicy {
+            never_expires: true,
+            limit_duration_by_active_time: false,
+            max_session_duration_sec: Some(7200),
+            ..policy_duration_10s_wall_clock()
+        };
+        let stale = Utc::now() - Duration::days(365);
+        assert!(!session_calendar_expired_stored(&p, stale, Utc::now()));
+    }
+
+    #[test]
+    fn calendar_expired_active_time_ignores_stale_column() {
+        let p = policy_duration_10s_active_only();
+        let stale = Utc::now() - Duration::days(365);
+        assert!(!session_calendar_expired_stored(&p, stale, Utc::now()));
+    }
+
+    #[test]
+    fn calendar_expired_wall_clock_session_when_past() {
+        let p = policy_duration_10s_wall_clock();
+        let stale = Utc::now() - Duration::seconds(1);
+        assert!(session_calendar_expired_stored(&p, stale, Utc::now()));
+    }
+
+    #[test]
+    fn expires_at_from_policy_active_time_uses_far_future() {
+        let mut proto = ProxyConnectionPolicy::default();
+        proto.limit_duration_by_active_time = Some(true);
+        proto.max_session_duration_sec = Some(7200);
+        let now = Utc::now();
+        let exp = expires_at_from_policy(&proto, now);
+        assert!(exp > now + Duration::days(30_000));
     }
 }

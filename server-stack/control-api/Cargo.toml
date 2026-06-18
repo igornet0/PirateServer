@@ -17,6 +17,7 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "postgres"] }
 deploy-core = { path = "../deploy-core" }
 deploy-auth = { path = "../deploy-auth" }
 deploy-control = { path = "../deploy-control" }
+ingress-config = { path = "../ingress-config" }
 xray-export = { path = "../xray-export" }
 deploy-proto = { path = "../../proto" }
 ed25519-dalek = "2"
@@ -31,6 +32,7 @@ url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
 redis = { version = "0.27", features = ["tokio-comp"] }
 sha2 = { workspace = true }
+semver = "1"
 
 [target.'cfg(unix)'.dependencies]
 portable-pty = "0.8"

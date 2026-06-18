@@ -1,0 +1,20 @@
+[package]
+name = "pirate-vpn-ui"
+version = "0.2.0"
+edition = "2021"
+description = "PirateVPN — Tauri shell (desktop + mobile)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"], default-features = true }
+tauri-plugin-pirate-vpn = { path = "../../tauri-plugin-pirate-vpn" }
+vpn-client = { path = "../../vpn-client" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+pirate-vpn-app = { path = "../../vpn-app" }
+vpn-mobile-core = { path = "../../vpn-mobile-core" }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+rfd = "0.15"

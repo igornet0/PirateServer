@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-vpn-mobile-build-singbox-config"
+description = "Enables the vpn_mobile_build_singbox_config command without any pre-configured scope."
+commands.allow = ["vpn_mobile_build_singbox_config"]
+
+[[permission]]
+identifier = "deny-vpn-mobile-build-singbox-config"
+description = "Denies the vpn_mobile_build_singbox_config command without any pre-configured scope."
+commands.deny = ["vpn_mobile_build_singbox_config"]

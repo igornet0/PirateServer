@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "default",
+  "description": "Default window and core permissions",
+  "windows": ["main", "rules"],
+  "webviews": ["main", "rules"],
+  "local": true,
+  "remote": {
+    "urls": ["http://localhost:5175", "http://localhost:5175/*"]
+  },
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:webview:allow-create-webview-window",
+    "core:webview:allow-get-all-webviews",
+    "core:window:allow-create",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
+    "core:window:allow-get-all-windows",
+    "core:window:allow-set-focus",
+    "core:window:allow-show",
+    "core:window:allow-unminimize",
+    "core:window:allow-is-visible",
+    "core:window:allow-is-minimized",
+    "pirate-vpn:allow-vpn-mobile"
+  ]
+}

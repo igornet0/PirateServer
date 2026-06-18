@@ -10,6 +10,7 @@ import { useI18n } from "./i18n";
 
 type InternetProxyStatus = {
   running: boolean;
+  mode?: string;
   listen: string;
   lastError: string | null;
 };
@@ -45,6 +46,18 @@ type BoardRulesForm = {
   boardId: string;
   globalBypass: string[];
   bypass: string[];
+};
+
+type VpnProfile = {
+  id: string;
+  url: string;
+  board_label: string;
+  configured_at_ms: number;
+};
+
+type VpnProfilesFile = {
+  profiles: VpnProfile[];
+  active_id?: string | null;
 };
 
 const btnBase =
@@ -91,6 +104,12 @@ export function InternetTrafficPanel() {
 
   const [logsOpen, setLogsOpen] = useState(false);
   const [proxyLogs, setProxyLogs] = useState<ProxyTraceEntry[]>([]);
+  const [serviceMsg, setServiceMsg] = useState<string | null>(null);
+
+  const [vpnProfiles, setVpnProfiles] = useState<VpnProfile[]>([]);
+  const [selectedVpnId, setSelectedVpnId] = useState("");
+  const [bundleText, setBundleText] = useState("");
+  const [bundleMsg, setBundleMsg] = useState<string | null>(null);
 
   const trafficSourceNormalized = (raw: string | undefined): TrafficRuleSourceUi => {
     const t = (raw ?? "").trim().toLowerCase();
@@ -113,6 +132,19 @@ export function InternetTrafficPanel() {
       setProxyLogs(rows);
     } catch {
       setProxyLogs([]);
+    }
+  }, []);
+
+  const loadVpnProfiles = useCallback(async () => {
+    try {
+      const raw = await invoke<string>("control_api_list_vpn_profiles_json");
+      const file = JSON.parse(raw) as VpnProfilesFile;
+      const profiles = file.profiles ?? [];
+      setVpnProfiles(profiles);
+      const active = file.active_id?.trim() || profiles[0]?.id || "";
+      setSelectedVpnId((prev) => prev || active);
+    } catch {
+      setVpnProfiles([]);
     }
   }, []);
 
@@ -154,7 +186,8 @@ export function InternetTrafficPanel() {
     void loadSettings();
     void loadRulesForm();
     void loadBoardForm();
-  }, [refreshStatus, loadSettings, loadRulesForm, loadBoardForm]);
+    void loadVpnProfiles();
+  }, [refreshStatus, loadSettings, loadRulesForm, loadBoardForm, loadVpnProfiles]);
 
   useIntervalWhenVisible(() => void refreshStatus(), 4000, true);
 
@@ -173,6 +206,37 @@ export function InternetTrafficPanel() {
     [],
   );
 
+  const selectedVpnProfile = vpnProfiles.find((p) => p.id === selectedVpnId) ?? null;
+
+  const onApplyVpnBundle = async () => {
+    setBundleMsg(null);
+    const raw = bundleText.trim();
+    if (!raw) {
+      setBundleMsg(tr("Вставьте pirate-vpn-auth JSON", "Paste pirate-vpn-auth JSON"));
+      return;
+    }
+    setBusy(true);
+    try {
+      const profileJson = await invoke<string>("control_api_apply_auth_vpn_bundle", {
+        bundleJson: raw,
+      });
+      const profile = JSON.parse(profileJson) as VpnProfile;
+      setBundleText("");
+      setBundleMsg(
+        tr(
+          `Профиль ${profile.id} готов. Запустите VPN или: pirate board --url ${profile.url}`,
+          `Profile ${profile.id} ready. Start VPN here or: pirate board --url ${profile.url}`,
+        ),
+      );
+      await loadVpnProfiles();
+      setSelectedVpnId(profile.id);
+    } catch (e) {
+      setBundleMsg(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const onToggleProxy = async () => {
     if (status?.running) {
       setBusy(true);
@@ -186,7 +250,8 @@ export function InternetTrafficPanel() {
     }
     setBusy(true);
     try {
-      await invoke("internet_proxy_start", { listen: null });
+      const boardId = selectedVpnProfile?.board_label?.trim() || null;
+      await invoke("internet_proxy_start", { listen: null, boardId });
       await refreshStatus();
     } catch (e) {
       setStatus((prev) =>
@@ -194,7 +259,8 @@ export function InternetTrafficPanel() {
           ? { ...prev, lastError: String(e) }
           : {
               running: false,
-              listen: DEFAULT_PROXY_LISTEN,
+              mode: "singbox",
+              listen: "tun",
               lastError: String(e),
             },
       );
@@ -297,7 +363,22 @@ export function InternetTrafficPanel() {
     }
   };
 
-  const proxyUrl = `http://${(status?.listen ?? DEFAULT_PROXY_LISTEN).replace(/^https?:\/\//, "")}`;
+  const isConnectMode = status?.mode === "connect";
+  const isTunMode = !isConnectMode && (status?.mode === "singbox" || status?.listen === "tun");
+  const proxyUrl = `http://${(isConnectMode ? status?.listen ?? DEFAULT_PROXY_LISTEN : DEFAULT_PROXY_LISTEN).replace(/^https?:\/\//, "")}`;
+
+  const onInstallBoardService = async () => {
+    setServiceMsg(null);
+    setBusy(true);
+    try {
+      const msg = await invoke<string>("install_pirate_board_service_macos");
+      setServiceMsg(msg);
+    } catch (e) {
+      setServiceMsg(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const curBundle = bundlesForm
     ? bundlesForm[rulesTab]
@@ -323,14 +404,20 @@ export function InternetTrafficPanel() {
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-slate-500">
             {tr(
-              "Локальный прокси HTTP CONNECT на этом Mac; трафик к серверу идет через подписанный gRPC ",
-              "Local HTTP CONNECT proxy on this Mac; traffic sent to server goes via signed gRPC ",
+              "sing-box TUN: системный трафик автоматически идёт через сервер (gRPC ",
+              "sing-box TUN: system traffic is routed automatically via server (gRPC ",
             )}
-            <code className="text-slate-400">ProxyTunnel</code>.{" "}
+            <code className="text-slate-400">ProxyTunnel</code>
             {tr(
-              "Для HTTPS правила анализируют только имя хоста из CONNECT, не путь и не тело запроса.",
-              "For HTTPS, rules inspect only host name from CONNECT, not path or request body.",
+              "). На macOS/Linux нужны права администратора — запустите приложение с sudo или используйте CLI: ",
+              "). On macOS/Linux admin rights are required — run with elevated privileges or use CLI: ",
             )}
+            <code className="text-slate-400">sudo pirate board</code>.{" "}
+            {tr(
+              "Режим connect (:3128) — только через ",
+              "Legacy connect mode (:3128) — manual ",
+            )}
+            <code className="text-slate-400">HTTPS_PROXY</code>.
           </p>
           <div className="mt-3 inline-flex rounded-xl border border-white/10 p-0.5">
             <button
@@ -368,10 +455,68 @@ export function InternetTrafficPanel() {
         >
           {status?.running ? t("auto.InternetTrafficPanel_tsx.10") : t("auto.InternetTrafficPanel_tsx.11")}
         </span>
+        {status?.running && isTunMode ? (
+          <span className="rounded-lg bg-sky-950/50 px-2 py-1 text-xs font-medium text-sky-200">
+            {tr("TUN активен", "TUN active")}
+          </span>
+        ) : null}
+        {status?.mode ? (
+          <span className="rounded-lg bg-black/30 px-2 py-1 text-xs text-slate-400">
+            {status.mode}
+          </span>
+        ) : null}
         {status?.lastError ? (
           <span className="max-w-full truncate text-xs text-rose-300" title={status.lastError}>
             {status.lastError}
           </span>
+        ) : null}
+      </div>
+      {serviceMsg ? (
+        <p className="mt-2 text-xs text-slate-400">{serviceMsg}</p>
+      ) : null}
+
+      <div className="mt-4 rounded-xl border border-white/10 bg-black/25 p-3">
+        <p className="text-xs font-medium text-slate-300">
+          {tr("Импорт подключения (pirate-vpn-auth)", "Import connection (pirate-vpn-auth)")}
+        </p>
+        <textarea
+          value={bundleText}
+          onChange={(e) => setBundleText(e.target.value)}
+          rows={3}
+          placeholder='{"id":"user32","url":"https://…","key":"…","auth":{"token":"…","url":"…","pairing":"…"}}'
+          className="mt-2 w-full rounded-lg border border-white/10 bg-black/40 px-3 py-2 font-mono text-[11px] text-slate-200"
+        />
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void onApplyVpnBundle()}
+            disabled={busy}
+            className={`${btnBase} border border-red-800/50 bg-red-950/40 px-3 py-1.5 text-xs text-orange-100`}
+          >
+            {tr("Применить bundle", "Apply bundle")}
+          </button>
+          {vpnProfiles.length > 0 ? (
+            <label className="flex items-center gap-2 text-xs text-slate-400">
+              {tr("Профиль VPN", "VPN profile")}
+              <select
+                value={selectedVpnId}
+                onChange={(e) => setSelectedVpnId(e.target.value)}
+                className="rounded-lg border border-white/10 bg-black/40 px-2 py-1 text-xs text-slate-200"
+              >
+                {vpnProfiles.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.id} ({p.board_label})
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+        </div>
+        {bundleMsg ? <p className="mt-2 text-xs text-slate-400">{bundleMsg}</p> : null}
+        {selectedVpnProfile ? (
+          <p className="mt-2 truncate text-[11px] text-slate-500" title={selectedVpnProfile.url}>
+            {tr("Bootstrap", "Bootstrap")}: {selectedVpnProfile.url}
+          </p>
         ) : null}
       </div>
 
@@ -401,17 +546,54 @@ export function InternetTrafficPanel() {
           <ScrollText className="h-4 w-4" />
           {t("auto.InternetTrafficPanel_tsx.15")}
         </button>
+        <button
+          type="button"
+          onClick={() => void onInstallBoardService()}
+          disabled={busy}
+          className={`${btnBase} shrink-0 border border-slate-600/50 bg-slate-900/50 text-slate-200 hover:bg-slate-900/70`}
+          title={tr(
+            "macOS: LaunchDaemon (sudo, автозапуск)",
+            "macOS: LaunchDaemon (sudo, auto-start)",
+          )}
+        >
+          {tr("Сервис macOS", "macOS service")}
+        </button>
       </div>
 
       <div className="mt-5 rounded-xl border border-white/10 bg-black/25 p-3 text-xs text-slate-400">
-        <p className="font-medium text-slate-300">{t("auto.InternetTrafficPanel_tsx.16")}</p>
-        <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-orange-100/85">
-          {`export HTTPS_PROXY=${proxyUrl}
+        {isConnectMode ? (
+          <>
+            <p className="font-medium text-slate-300">{t("auto.InternetTrafficPanel_tsx.16")}</p>
+            <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-orange-100/85">
+              {`export HTTPS_PROXY=${proxyUrl}
 export HTTP_PROXY=${proxyUrl}`}
-        </pre>
-        <p className="mt-2 text-slate-500">
-          {t("auto.InternetTrafficPanel_tsx.17")}
-        </p>
+            </pre>
+            <p className="mt-2 text-slate-500">{t("auto.InternetTrafficPanel_tsx.17")}</p>
+          </>
+        ) : (
+          <>
+            <p className="font-medium text-slate-300">
+              {tr("Системный VPN (sing-box)", "System VPN (sing-box)")}
+            </p>
+            <p className="mt-2 text-slate-500">
+              {status?.running
+                ? tr(
+                    "Трафик приложений идёт через TUN (TCP + DNS-over-TCP шифруются через gRPC). Проверка: curl https://api.ipify.org",
+                    "App traffic uses TUN (TCP + DNS-over-TCP encrypted via gRPC). Test: curl https://api.ipify.org",
+                  )
+                : tr(
+                    "После включения нужны права администратора (sudo pirate board). UDP блокируется (fail-closed).",
+                    "When enabled, admin rights required (sudo pirate board). UDP is blocked (fail-closed).",
+                  )}
+            </p>
+            <p className="mt-2 text-slate-600">
+              {tr(
+                "Автозапуск: кнопка «Сервис macOS» или scripts/install-pirate-board-macos.sh",
+                "Auto-start: «macOS service» button or scripts/install-pirate-board-macos.sh",
+              )}
+            </p>
+          </>
+        )}
       </div>
 
       <div className="mt-6 border-t border-white/10 pt-5">

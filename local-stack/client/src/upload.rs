@@ -12,6 +12,7 @@ use deploy_proto::DeployServiceClient;
 use ed25519_dalek::SigningKey;
 use futures_util::stream::poll_fn;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -398,6 +399,10 @@ pub async fn pack_directory_for_deploy<F>(
     project_id: &str,
     chunk_size: usize,
     on_event: &Arc<Mutex<F>>,
+    deploy_endpoint: Option<&str>,
+    signing_key: Option<&SigningKey>,
+    cmd_vars: Option<&BTreeMap<String, String>>,
+    pack_full: bool,
 ) -> Result<PackedDeployArtifact, String>
 where
     F: FnMut(DeployProgressEvent) + Send + 'static,
@@ -421,10 +426,40 @@ where
     let manifest_path = dir.join("pirate.toml");
     let manifest_toml = std::fs::read_to_string(&manifest_path).ok();
     let manifest_opt = PirateManifest::read_file(&manifest_path).ok();
-    let release_outputs = manifest_opt
-        .as_ref()
-        .map(|m| m.release_output_paths())
-        .unwrap_or_default();
+    let server_has_release = if pack_full {
+        false
+    } else if let Some(ep) = deploy_endpoint {
+        crate::host_cmd_vars::fetch_server_has_app_release(ep, project_id, signing_key)
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let release_outputs = match manifest_opt.as_ref() {
+        Some(_) => {
+            let (_, outputs) = crate::host_cmd_vars::resolve_deploy_cmd_vars_for_pack(
+                &dir,
+                cmd_vars,
+                deploy_endpoint,
+                signing_key,
+                pack_full,
+                server_has_release,
+            )
+            .await?;
+            if server_has_release && !pack_full {
+                eprintln!(
+                    "incremental pack: {}",
+                    if outputs.is_empty() {
+                        "(no [update] paths; using [build])".to_string()
+                    } else {
+                        outputs.join(", ")
+                    }
+                );
+            }
+            outputs
+        }
+        None => Vec::new(),
+    };
     if release_outputs.is_empty() {
         eprintln!(
             "warning: [build].output_path(s) is not set; fallback to project root packaging with .pirateignore filtering"
@@ -540,6 +575,8 @@ pub async fn deploy_directory(
     project_id: &str,
     chunk_size: usize,
     signing_key: Option<&SigningKey>,
+    cmd_vars: Option<&BTreeMap<String, String>>,
+    pack_full: bool,
 ) -> Result<DeploySummary, String> {
     deploy_directory_with_progress(
         endpoint,
@@ -549,6 +586,8 @@ pub async fn deploy_directory(
         chunk_size,
         signing_key,
         |_ev: DeployProgressEvent| {},
+        cmd_vars,
+        pack_full,
     )
     .await
 }
@@ -562,113 +601,39 @@ pub async fn deploy_directory_with_progress<F>(
     chunk_size: usize,
     signing_key: Option<&SigningKey>,
     on_event: F,
+    cmd_vars: Option<&BTreeMap<String, String>>,
+    pack_full: bool,
 ) -> Result<DeploySummary, String>
 where
     F: FnMut(DeployProgressEvent) + Send + 'static,
 {
     let on_event = Arc::new(Mutex::new(on_event));
 
-    let emit = |ev: DeployProgressEvent| {
-        if let Ok(mut f) = on_event.lock() {
-            (f)(ev);
-        }
-    };
+    let packed = pack_directory_for_deploy(
+        dir,
+        version,
+        project_id,
+        chunk_size,
+        &on_event,
+        Some(endpoint),
+        signing_key,
+        cmd_vars,
+        pack_full,
+    )
+    .await?;
 
-    emit(DeployProgressEvent::phase_only("prepare"));
-
-    let dir = dir.canonicalize().map_err(|e| {
-        format!("cannot resolve {}: {e}", dir.display())
-    })?;
-    if !dir.is_dir() {
-        return Err(format!("not a directory: {}", dir.display()));
-    }
-    crate::ops::validate_version(version).map_err(|e| e.to_string())?;
-    deploy_core::validate_project_id(project_id).map_err(|e| e.to_string())?;
-    let manifest_path = dir.join("pirate.toml");
-    let manifest_toml = std::fs::read_to_string(&manifest_path).ok();
-    let manifest_opt = PirateManifest::read_file(&manifest_path).ok();
-    let release_outputs = manifest_opt
-        .as_ref()
-        .map(|m| m.release_output_paths())
-        .unwrap_or_default();
-    if release_outputs.is_empty() {
-        eprintln!(
-            "warning: [build].output_path(s) is not set; fallback to project root packaging with .pirateignore filtering"
-        );
-    }
-
-    emit(DeployProgressEvent::phase_only("archive"));
-
-    let tmp_path = std::env::temp_dir().join(format!(
-        "pirate-deploy-{}-{}.tar.gz",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let pack_dst = tmp_path.clone();
-    let dir_for_pack = dir.clone();
-    let outputs = release_outputs.clone();
-    let ignore = dir.join(".pirateignore");
-    let manifest_for_pack = manifest_opt.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::ops::pack_release_sources_to_path(
-            &dir_for_pack,
-            &outputs,
-            Some(&ignore),
-            &pack_dst,
-            manifest_for_pack.as_ref(),
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-
-    let meta = tokio::fs::metadata(&tmp_path)
-        .await
-        .map_err(|e| e.to_string())?;
-    let artifact_bytes = meta.len();
-    let cs = chunk_size.max(1);
-    let chunk_count = ((artifact_bytes as usize) + cs - 1) / cs;
-
-    emit(DeployProgressEvent::phase_only("upload"));
-
-    let file = tokio::fs::File::open(&tmp_path)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let on_ev = on_event.clone();
-    let upload_result = upload_artifact_from_async_read_with_upload_progress(
+    let summary = upload_packed_tar_gz_grpc(
         endpoint,
-        file,
-        Some(artifact_bytes),
+        &packed,
         version,
         project_id,
         chunk_size,
         signing_key,
-        manifest_toml.as_deref(),
-        "tar_gz",
-        move |sent, total| {
-            if let Ok(mut f) = on_ev.lock() {
-                (f)(DeployProgressEvent::upload_bytes(sent, total));
-            }
-        },
+        &on_event,
     )
-    .await
-    .map_err(|s| {
-        let m = s.message();
-        if m.is_empty() {
-            format!("{s:?}")
-        } else {
-            m.to_string()
-        }
-    });
-    let _ = tokio::fs::remove_file(&tmp_path).await;
-    let response = upload_result?;
-    emit(DeployProgressEvent::phase_only("apply"));
-    Ok(DeploySummary {
-        response,
-        artifact_bytes,
-        chunk_count,
-    })
+    .await;
+    let _ = tokio::fs::remove_file(&packed.path).await;
+    summary
 }
 
 /// Stream server-stack tarball to deploy-server (`UploadServerStack`).

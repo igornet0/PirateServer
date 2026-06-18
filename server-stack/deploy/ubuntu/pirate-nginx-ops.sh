@@ -63,6 +63,7 @@ case "$CMD" in
         nginx -t 2>&1
       fi
     }
+    mkdir -p "$(dirname "$TARGET")"
     if [ ! -f "$TARGET" ]; then
       install -m 0644 "$TMP" "$TARGET"
       OUT="$(nginx_test)" || {

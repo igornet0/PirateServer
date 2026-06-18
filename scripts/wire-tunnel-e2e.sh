@@ -90,7 +90,7 @@ run_one() {
     exit 1
   fi
   echo "==> board + curl via ProxyTunnel ($name)"
-  client board \
+  client board --mode connect \
     --listen "127.0.0.1:${port}" \
     --endpoint "$GRPC" \
     --session-token "$token" \

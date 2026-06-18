@@ -236,3 +236,39 @@ fn pack_directory_applies_pirateignore() {
     let _ = fs::remove_file(&out);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pack_directory_with_pirate_toml_includes_manifest() {
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("deploy-client-pirate-toml-{pid}"));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("dist")).unwrap();
+    fs::write(root.join("dist/app.js"), b"ok").unwrap();
+    fs::write(
+        root.join("pirate.toml"),
+        r#"
+[project]
+name = "x"
+version = "0.1.0"
+
+[build]
+output_path = "dist"
+"#,
+    )
+    .unwrap();
+
+    let packed = pack_directory(&root).unwrap();
+    let out = std::env::temp_dir().join(format!("deploy-client-pirate-toml-{pid}.tar.gz"));
+    let _ = fs::remove_file(&out);
+    fs::write(&out, packed).unwrap();
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&out).unwrap()));
+    let mut names = Vec::<String>::new();
+    for e in ar.entries().unwrap() {
+        let e = e.unwrap();
+        names.push(e.path().unwrap().to_string_lossy().to_string());
+    }
+    assert!(names.iter().any(|n| n == "pirate.toml"));
+    assert!(names.iter().any(|n| n == "dist/app.js"));
+    let _ = fs::remove_file(&out);
+    let _ = fs::remove_dir_all(&root);
+}

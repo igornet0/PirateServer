@@ -1,0 +1,58 @@
+{
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {
+        "udp": true
+      },
+      "tag": "socks-in"
+    }
+  ],
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "shop.tgcryptomarket.ru",
+            "port": 48656,
+            "users": [
+              {
+                "encryption": "none",
+                "flow": null,
+                "id": "82a51068-dec3-463d-8e0e-a52b977f18db"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "https://shop.tgcryptomarket.ru"
+        }
+      },
+      "tag": "proxy-out"
+    },
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "network": "tcp,udp",
+        "outboundTag": "proxy-out",
+        "type": "field"
+      }
+    ]
+  }
+}

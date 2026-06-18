@@ -9,7 +9,7 @@ User=pirate
 Group=pirate
 EnvironmentFile=-/etc/pirate-deploy.env
 Environment=RUST_LOG=info
-ExecStart=/usr/local/bin/deploy-server --root /var/lib/pirate/deploy -p 50051
+ExecStart=/usr/local/bin/deploy-server --root /var/lib/pirate/deploy --bind 127.0.0.1 -p 50052
 Restart=on-failure
 RestartSec=3
 

@@ -11,7 +11,7 @@ use crate::tunnel_registry::{redis_fields_snapshot, RedisTunnelDropGuard, Tunnel
 use deploy_core::{
     normalize_project_id, pirate_project::PirateManifest,
     pirate_project::read_pirate_project_version_from_deploy_root, process_manager,
-    project_deploy_root, read_current_version_from_symlink,
+    project_deploy_root, read_current_version_from_symlink, DEFAULT_MANIFEST_CMD_TIMEOUT,
     read_host_stack_ui_flags, read_server_stack_bundle_version_from_var_lib, refresh_process_state,
     release_dir_for_version, status_current_version_display, validate_project_id,
     validate_version as validate_version_core, AppState,
@@ -19,9 +19,11 @@ use deploy_core::{
 use crate::auth::ServerAuth;
 use crate::session_audit::{peer_ip_from_request, register_authenticated_client, SessionAuditHub};
 use deploy_auth::{parse_verifying_key_b64, raw_pubkey_b64_url, META_PUBKEY};
-use deploy_db::{DbStore, GrpcProxySessionRow};
+use deploy_auth::vpn_client_version_from_metadata;
+use deploy_db::{update_required, DbStore, GrpcProxySessionRow};
 use deploy_auth::{
-    now_unix_ms, signing_payload, verify_rpc_metadata, verify_upload_metadata,
+    now_unix_ms, project_id_from_metadata, signing_payload, verify_rpc_metadata,
+    verify_upload_metadata,
     verify_upload_server_stack_metadata, META_PROJECT, META_STACK_APPLY_SHA256, META_VERSION,
 };
 use deploy_control::{
@@ -609,6 +611,8 @@ pub struct DeployServiceImpl {
     pub nginx_apply_site_script: PathBuf,
     /// Privileged nginx ops (`pirate-nginx-ops.sh`).
     pub nginx_ops_script: PathBuf,
+    /// Session-scoped active time registry (shared across parallel tunnels).
+    pub session_active: Arc<crate::session_active::SessionActiveRegistry>,
 }
 
 impl DeployServiceImpl {
@@ -633,6 +637,7 @@ impl DeployServiceImpl {
         quic_dataplane: Option<crate::quic::QuicDataplaneState>,
         nginx_apply_site_script: PathBuf,
         nginx_ops_script: PathBuf,
+        session_active: Arc<crate::session_active::SessionActiveRegistry>,
     ) -> Self {
         Self {
             base_root,
@@ -655,6 +660,7 @@ impl DeployServiceImpl {
             quic_dataplane,
             nginx_apply_site_script,
             nginx_ops_script,
+            session_active,
         }
     }
 
@@ -887,6 +893,48 @@ async fn stop_child(child: &mut tokio::process::Child) {
         warn!(error = %e, "kill child");
     }
     let _ = child.wait().await;
+}
+
+async fn run_stop_cmd_for_release(root: &Path, current_version: &str) -> Result<(), Status> {
+    let ver = if !current_version.is_empty() {
+        current_version.to_string()
+    } else {
+        read_current_version_from_symlink(root).unwrap_or_default()
+    };
+    if ver.is_empty() {
+        return Ok(());
+    }
+    let rd = release_dir_for_version(root, &ver);
+    let manifest_path = rd.join("pirate.toml");
+    if !manifest_path.is_file() {
+        return Ok(());
+    }
+    let m = PirateManifest::read_file(&manifest_path)
+        .map_err(|e| Status::internal(format!("read pirate.toml: {e}")))?;
+    let stop_cmd = m.stop.cmd.trim().to_string();
+    if stop_cmd.is_empty() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        process_manager::run_manifest_cmd(&rd, &m, &stop_cmd, DEFAULT_MANIFEST_CMD_TIMEOUT)
+    })
+    .await
+    .map_err(|e| Status::internal(e.to_string()))?
+    .map_err(|e| Status::failed_precondition(format!("stop.cmd: {e}")))
+}
+
+async fn stop_project(root: &Path, st: &mut AppState) -> Result<(), Status> {
+    run_stop_cmd_for_release(root, &st.current_version).await?;
+    if let Some(ref mut c) = st.child {
+        stop_child(c).await;
+        st.child = None;
+    }
+    if let Some(mut rs) = process_manager::read_runtime_state(root) {
+        rs.status = "stopped".to_string();
+        rs.pid = None;
+        let _ = process_manager::write_runtime_state(root, &rs);
+    }
+    Ok(())
 }
 
 fn occupied_ports_from_manifest(manifest: &PirateManifest) -> Vec<u16> {
@@ -1342,33 +1390,67 @@ impl DeployService for DeployServiceImpl {
             return Err(Status::invalid_argument("SHA-256 mismatch"));
         }
 
-        let release_dir = release_dir_for_version(&project_root, &version);
-        tokio::fs::create_dir_all(deploy_core::releases_dir(&project_root))
-            .await
-            .map_err(|e| Status::internal(format!("releases dir: {e}")))?;
+        let previous_version = read_current_version_from_symlink(&project_root)
+            .filter(|v| !v.trim().is_empty());
+
+        let manifest_pre: Option<PirateManifest> = manifest_toml_from_stream
+            .as_ref()
+            .and_then(|raw| {
+                if raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(PirateManifest::parse(raw).map_err(|e| e.to_string()))
+                }
+            })
+            .transpose()
+            .map_err(Status::internal)?;
 
         let tp = temp_path.clone();
-        let rd = release_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            if rd.exists() {
-                std::fs::remove_dir_all(&rd).map_err(|e| e.to_string())?;
-            }
-            std::fs::create_dir_all(&rd).map_err(|e| e.to_string())?;
-            unpack_tar_gz(&tp, &rd).map_err(|e| e.to_string())?;
-            ensure_run_sh_executable(&rd);
-            std::fs::remove_file(&tp).map_err(|e| e.to_string())?;
-            Ok::<(), String>(())
-        })
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?
-        .map_err(|e| Status::internal(e))?;
+        let root = project_root.clone();
+        let ver = version.clone();
+        let prev = previous_version.clone();
+        let sidecar2 = manifest_toml_from_stream.clone();
 
-        let rd_apply = release_dir.clone();
-        let sidecar2 = manifest_toml_from_stream;
         let sidecar_result = tokio::task::spawn_blocking(
             move || -> Result<(Option<PirateManifest>, Option<process_manager::NginxSnippetWriteResult>), String> {
+                if let Some(m) = manifest_pre {
+                    let out = deploy_core::apply_release_artifact(deploy_core::ApplyReleaseOptions {
+                        project_root: &root,
+                        version: &ver,
+                        tar_path: &tp,
+                        manifest: &m,
+                        previous_version: prev.as_deref(),
+                    })?;
+                    std::fs::remove_file(&tp).map_err(|e| e.to_string())?;
+                    return Ok((Some(out.manifest), out.nginx_snippet));
+                }
+
+                let rd = release_dir_for_version(&root, &ver);
+                if rd.exists() {
+                    std::fs::remove_dir_all(&rd).map_err(|e| e.to_string())?;
+                }
+                std::fs::create_dir_all(&rd).map_err(|e| e.to_string())?;
+                unpack_tar_gz(&tp, &rd).map_err(|e| e.to_string())?;
+                ensure_run_sh_executable(&rd);
+                std::fs::remove_file(&tp).map_err(|e| e.to_string())?;
+
                 let apply = |m: &PirateManifest| -> Result<Option<process_manager::NginxSnippetWriteResult>, String> {
-                    process_manager::apply_sidecar_manifest(&rd_apply, m).map_err(|e| e.to_string())
+                    let snippet = process_manager::apply_sidecar_manifest(&rd, m)
+                        .map_err(|e| e.to_string())?;
+                    deploy_core::shared_layout::ensure_shared_dirs(&root, m)
+                        .map_err(|e| e.to_string())?;
+                    deploy_core::shared_layout::apply_shared_links_into_release(&root, &rd, m)
+                        .map_err(|e| e.to_string())?;
+                    let prev_dir = prev.as_ref().map(|v| release_dir_for_version(&root, v));
+                    deploy_core::run_update_cmd(
+                        &rd,
+                        &root,
+                        m,
+                        prev.as_deref(),
+                        prev_dir.as_deref(),
+                        deploy_core::DEFAULT_UPDATE_CMD_TIMEOUT,
+                    )?;
+                    Ok(snippet)
                 };
                 if let Some(raw) = sidecar2 {
                     if !raw.trim().is_empty() {
@@ -1377,7 +1459,7 @@ impl DeployService for DeployServiceImpl {
                         return Ok((Some(m), snippet));
                     }
                 }
-                let p = rd_apply.join("pirate.toml");
+                let p = rd.join("pirate.toml");
                 if p.is_file() {
                     let m = PirateManifest::read_file(&p).map_err(|e| e.to_string())?;
                     let snippet = apply(&m)?;
@@ -1440,10 +1522,17 @@ impl DeployService for DeployServiceImpl {
         let bf = self.binary_fallback.clone();
         let mut map = self.states.lock().await;
         let st = map.entry(project_key.clone()).or_insert_with(AppState::default);
+        refresh_process_state(st);
+        if st.current_version.is_empty() {
+            if let Some(v) = read_current_version_from_symlink(&root) {
+                st.current_version = v;
+            }
+        }
 
-        if let Some(ref mut c) = st.child {
-            stop_child(c).await;
-            st.child = None;
+        if let Err(e) = stop_project(&root, st).await {
+            st.state = "error".to_string();
+            st.last_error = Some(e.message().to_string());
+            return Err(e);
         }
 
         if let Err(e) = set_current_symlink(&root, &version) {
@@ -1674,10 +1763,17 @@ impl DeployService for DeployServiceImpl {
         let bf = self.binary_fallback.clone();
         let mut map = self.states.lock().await;
         let st = map.entry(key.clone()).or_insert_with(AppState::default);
+        refresh_process_state(st);
+        if st.current_version.is_empty() {
+            if let Some(v) = read_current_version_from_symlink(&root) {
+                st.current_version = v;
+            }
+        }
 
-        if let Some(ref mut c) = st.child {
-            stop_child(c).await;
-            st.child = None;
+        if let Err(e) = stop_project(&root, st).await {
+            st.state = "error".to_string();
+            st.last_error = Some(e.message().to_string());
+            return Err(e);
         }
 
         if let Err(e) = set_current_symlink(&root, &v) {
@@ -1831,13 +1927,13 @@ impl DeployService for DeployServiceImpl {
 
         let ports_to_check = collect_ports_for_remove_project(&root);
 
-        let mut had_managed_process = false;
         let mut map = self.states.lock().await;
         let st = map.entry(key.clone()).or_insert_with(AppState::default);
-        if let Some(ref mut c) = st.child {
-            had_managed_process = true;
-            stop_child(c).await;
-            st.child = None;
+        refresh_process_state(st);
+        let had_managed_process = st.child.is_some();
+        if let Err(e) = stop_project(&root, st).await {
+            drop(map);
+            return Err(e);
         }
         drop(map);
 
@@ -1958,10 +2054,13 @@ impl DeployService for DeployServiceImpl {
         let st = map.entry(key.clone()).or_insert_with(AppState::default);
         refresh_process_state(st);
 
-        if let Some(ref mut c) = st.child {
-            stop_child(c).await;
-            st.child = None;
+        if st.current_version.is_empty() {
+            if let Some(v) = read_current_version_from_symlink(&root) {
+                st.current_version = v;
+            }
         }
+
+        stop_project(&root, st).await?;
         st.state = "stopped".to_string();
         st.last_error = None;
 
@@ -2035,9 +2134,8 @@ impl DeployService for DeployServiceImpl {
             )));
         }
 
-        if let Some(ref mut c) = st.child {
-            stop_child(c).await;
-            st.child = None;
+        if let Err(e) = stop_project(&root, st).await {
+            return Err(e);
         }
 
         let ports_to_check = collect_ports_for_remove_project(&root);
@@ -2492,6 +2590,7 @@ impl DeployService for DeployServiceImpl {
         } else {
             None
         };
+        let manifest_json = deploy_core::enrich_stack_manifest_json(manifest_json);
 
         let deploy_server_binary_version = Some(env!("CARGO_PKG_VERSION").to_string());
 
@@ -2530,7 +2629,8 @@ impl DeployService for DeployServiceImpl {
             Status::failed_precondition("authentication disabled; ProxyTunnel unavailable")
         })?;
         let meta = request.metadata().clone();
-        let sign_payload = signing_payload("ProxyTunnel", "default", "");
+        let project_id = project_id_from_metadata(&meta);
+        let sign_payload = signing_payload("ProxyTunnel", &project_id, "");
         {
             let peers = auth.peers.read();
             verify_rpc_metadata(
@@ -2543,6 +2643,20 @@ impl DeployService for DeployServiceImpl {
             )
             .map_err(|e| Status::unauthenticated(e.to_string()))?;
             register_authenticated_client(&request, &meta);
+        }
+
+        if let Some(ref db) = self.db {
+            if let Ok(policy) = db.vpn_client_get_policy().await {
+                if policy.min_version != "0.0.0" {
+                    let client_ver = vpn_client_version_from_metadata(&meta).unwrap_or_default();
+                    if client_ver.is_empty() || update_required(&client_ver, &policy.min_version) {
+                        return Err(Status::permission_denied(format!(
+                            "client update required: minimum PirateVPN version is {}",
+                            policy.min_version
+                        )));
+                    }
+                }
+            }
         }
 
         let mut inbound = request.into_inner();
@@ -2562,12 +2676,17 @@ impl DeployService for DeployServiceImpl {
         };
 
         // deploy_proto::ProxyWireMode: 0 = RAW_TCP_RELAY, 1 = VLESS, 2 = TROJAN, 3 = VMESS
-        let wire_mode = open.wire_mode.unwrap_or(0);
+        let mut wire_mode = open.wire_mode.unwrap_or(0);
+        let transport = open.transport.unwrap_or(0);
+        if transport == 1 && wire_mode != 0 {
+            return Err(Status::invalid_argument(
+                "UDP transport requires RAW_TCP_RELAY wire_mode",
+            ));
+        }
         let wire_json = open.wire_config_json.clone().unwrap_or_default();
-        let is_raw_wire = wire_mode == 0;
 
         let host = open.host.trim().to_string();
-        if is_raw_wire {
+        if wire_mode == 0 {
             if host.is_empty() {
                 return Err(Status::invalid_argument("proxy host is empty"));
             }
@@ -2581,13 +2700,22 @@ impl DeployService for DeployServiceImpl {
             ));
         }
 
-        let wire_params_parsed: Option<wire_protocol::WireParams> = if is_raw_wire {
+        let mut wire_params_parsed: Option<wire_protocol::WireParams> = if wire_mode == 0 {
             None
         } else {
             Some(wire_protocol::WireParams::from_json(wire_json.trim()).map_err(|e| {
                 Status::invalid_argument(format!("wire_config_json: {e}"))
             })?)
         };
+
+        if wire_mode == 0 {
+            if let Some(eg) = crate::egress_policy::resolve_egress(&host, open.port) {
+                wire_mode = eg.wire_mode;
+                wire_params_parsed = Some(eg.wire_params);
+            }
+        }
+
+        let _is_raw_wire = wire_mode == 0;
 
         let client_pubkey_for_traffic = meta
             .get(META_PUBKEY)
@@ -2629,21 +2757,18 @@ impl DeployService for DeployServiceImpl {
                     return Err(Status::permission_denied("session token not for this client key"));
                 }
                 let now = chrono::Utc::now();
-                if row.expires_at < now {
+                let policy = proxy_session::parse_policy_json(&row.policy_json)?;
+                if proxy_session::session_calendar_expired_stored(&policy, row.expires_at, now) {
                     return Err(Status::permission_denied("session expired"));
                 }
-                let policy = proxy_session::parse_policy_json(&row.policy_json)?;
                 if !proxy_session::is_schedule_allowed_stored(&policy, now)? {
                     return Err(Status::permission_denied("outside access schedule"));
                 }
-                if proxy_session::active_time_budget_exceeded(
+                if let Some(msg) = proxy_session::managed_open_active_time_denied(
                     &policy,
                     row.active_ms.max(0) as u64,
-                    0,
                 ) {
-                    return Err(Status::permission_denied(
-                        "session active time budget exhausted",
-                    ));
+                    return Err(Status::permission_denied(msg));
                 }
                 if proxy_session::max_duration_exceeded(&policy, row.first_open_at, now) {
                     return Err(Status::permission_denied("session max duration exceeded"));
@@ -2655,6 +2780,22 @@ impl DeployService for DeployServiceImpl {
                 )?;
                 Some((row, policy))
             };
+
+        if let Some((ref row, _)) = managed {
+            if let Some(item_v) = meta.get("x-catalog-item").and_then(|v| v.to_str().ok()) {
+                let base = deploy_core::catalog_names::catalog_item_id_base(item_v);
+                let expected = row
+                    .catalog_item_base
+                    .as_deref()
+                    .or(row.public_id.as_deref());
+                match expected {
+                    Some(exp) if exp == base => {}
+                    _ => {
+                        return Err(Status::permission_denied("catalog item id mismatch"));
+                    }
+                }
+            }
+        }
 
         let wire_params_parsed =
             apply_managed_wire_secrets(wire_params_parsed, wire_mode, &managed);
@@ -2675,6 +2816,15 @@ impl DeployService for DeployServiceImpl {
             .await?;
 
         let checkpoint_interval = tunnel_admission::checkpoint_interval_from_env();
+        let session_active_handle = match managed.as_ref() {
+            Some((row, pol)) => Some(self.session_active.acquire(
+                &row.session_id,
+                &row.client_pubkey_b64,
+                row.active_ms.max(0) as u64,
+                pol.idle_timeout_sec(),
+            )),
+            None => None,
+        };
         let managed_checkpoint: Option<ManagedTunnelCheckpoint> = match (
             db_opt.as_ref(),
             managed.as_ref(),
@@ -2690,6 +2840,7 @@ impl DeployService for DeployServiceImpl {
                 wire_mode: wire_mode as i32,
                 priority,
                 stream_correlation_id: stream_correlation_id.clone(),
+                session_active: session_active_handle.clone(),
             }),
             _ => None,
         };
@@ -2729,7 +2880,8 @@ impl DeployService for DeployServiceImpl {
         }
 
         let port = open.port;
-        let addr = format!("{host}:{port}");
+        let connect_host = crate::upstream_connect::resolve_connect_host(&host);
+        let connect_port = port as u16;
         let bytes_in = Arc::new(AtomicU64::new(0));
         let bytes_out = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel::<Result<ProxyServerMsg, Status>>(64);
@@ -2739,7 +2891,9 @@ impl DeployService for DeployServiceImpl {
         let tunnel_redis_cleanup = self.tunnel_redis.clone();
         let managed_checkpoint_wire = managed_checkpoint.clone();
         let managed_checkpoint_raw = managed_checkpoint.clone();
+        let session_active_raw = session_active_handle.clone();
         let prefer_quic_open = open.prefer_quic_data_plane.unwrap_or(false);
+        let transport = open.transport.unwrap_or(0);
         let quic_dp = self.quic_dataplane.clone();
         tokio::spawn(async move {
             let _redis_drop = RedisTunnelDropGuard {
@@ -2857,6 +3011,98 @@ impl DeployService for DeployServiceImpl {
                 return;
             }
 
+            let is_udp = transport == 1;
+            if is_udp {
+                if !crate::upstream_connect::udp_relay_enabled_from_env() {
+                    metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = tx
+                        .send(Ok(ProxyServerMsg {
+                            body: Some(proxy_server_msg::Body::OpenResult(ProxyOpenResult {
+                                ok: false,
+                                error: "UDP relay disabled on server".into(),
+                                quic_data_plane: false,
+                                quic_host: String::new(),
+                                quic_port: 0,
+                                data_plane_ticket: Vec::new(),
+                            })),
+                        }))
+                        .await;
+                    return;
+                }
+                if crate::p2p_guard::should_block_udp_open(&connect_host, connect_port) {
+                    metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = tx
+                        .send(Ok(ProxyServerMsg {
+                            body: Some(proxy_server_msg::Body::OpenResult(ProxyOpenResult {
+                                ok: false,
+                                error: "p2p blocked".into(),
+                                quic_data_plane: false,
+                                quic_host: String::new(),
+                                quic_port: 0,
+                                data_plane_ticket: Vec::new(),
+                            })),
+                        }))
+                        .await;
+                    return;
+                }
+                let _admission_guard = admission_guard;
+                let (udp, peer) = match crate::upstream_connect::open_upstream_udp(
+                    &connect_host,
+                    connect_port,
+                )
+                .await
+                {
+                    Err(e) => {
+                        metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
+                        let _ = tx
+                            .send(Ok(ProxyServerMsg {
+                                body: Some(proxy_server_msg::Body::OpenResult(ProxyOpenResult {
+                                    ok: false,
+                                    error: e.display_message(),
+                                    quic_data_plane: false,
+                                    quic_host: String::new(),
+                                    quic_port: 0,
+                                    data_plane_ticket: Vec::new(),
+                                })),
+                            }))
+                            .await;
+                        return;
+                    }
+                    Ok(pair) => pair,
+                };
+                if tx
+                    .send(Ok(ProxyServerMsg {
+                        body: Some(proxy_server_msg::Body::OpenResult(ProxyOpenResult {
+                            ok: true,
+                            error: String::new(),
+                            quic_data_plane: false,
+                            quic_host: String::new(),
+                            quic_port: 0,
+                            data_plane_ticket: Vec::new(),
+                        })),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                crate::udp_relay::run_raw_udp_relay(
+                    inbound,
+                    tx,
+                    udp,
+                    peer,
+                    managed_clone,
+                    bytes_in,
+                    bytes_out,
+                    db_opt,
+                    client_pubkey_for_traffic,
+                    metrics.clone(),
+                    managed_checkpoint_raw,
+                )
+                .await;
+                return;
+            }
+
             let use_quic = crate::quic::dataplane_enabled()
                 && quic_dp.is_some()
                 && prefer_quic_open;
@@ -2867,13 +3113,6 @@ impl DeployService for DeployServiceImpl {
                 let mut ticket_bin = [0u8; 32];
                 rand::thread_rng().fill_bytes(&mut ticket_bin);
                 let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
-                let idle_secs = managed_clone
-                    .as_ref()
-                    .map(|(_, p)| p.idle_timeout_sec())
-                    .unwrap_or(60);
-                let active = Arc::new(StdMutex::new(crate::quic::context::ActiveTracker::new(
-                    idle_secs,
-                )));
                 let session_id_for_task_q = managed_clone
                     .as_ref()
                     .map(|(r, _)| r.session_id.clone());
@@ -2889,11 +3128,9 @@ impl DeployService for DeployServiceImpl {
                     .as_ref()
                     .map(|(r, _)| r.bytes_out.max(0) as u64)
                     .unwrap_or(0);
-                let base_active_ms_q = managed_clone
+                let session_active_q = managed_checkpoint_raw
                     .as_ref()
-                    .map(|(r, _)| r.active_ms.max(0) as u64)
-                    .unwrap_or(0);
-
+                    .and_then(|cp| cp.session_active.clone());
                 let ctx = crate::quic::context::QuicRawContext {
                     expected_host: host.clone(),
                     expected_port: port as u16,
@@ -2911,8 +3148,7 @@ impl DeployService for DeployServiceImpl {
                     policy_for_task: policy_for_task_q,
                     base_in: base_in_q,
                     base_out: base_out_q,
-                    base_active_ms: base_active_ms_q,
-                    active,
+                    session_active: session_active_q,
                     completion: completion_tx,
                 };
                 qdp.ticket_store.insert(ticket_bin, ctx).await;
@@ -2970,19 +3206,16 @@ impl DeployService for DeployServiceImpl {
 
             let _admission_guard = admission_guard;
 
-            let tcp = match tokio::time::timeout(
-                Duration::from_secs(30),
-                tokio::net::TcpStream::connect(&addr),
-            )
-            .await
+            let tcp = match crate::upstream_connect::connect_upstream(&connect_host, connect_port)
+                .await
             {
-                Err(_) => {
+                Err(e) => {
                     metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
                     let _ = tx
                         .send(Ok(ProxyServerMsg {
                             body: Some(proxy_server_msg::Body::OpenResult(ProxyOpenResult {
                                 ok: false,
-                                error: "connect timeout".to_string(),
+                                error: e.display_message(),
                                 quic_data_plane: false,
                                 quic_host: String::new(),
                                 quic_port: 0,
@@ -2992,23 +3225,7 @@ impl DeployService for DeployServiceImpl {
                         .await;
                     return;
                 }
-                Ok(Err(e)) => {
-                    metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
-                    let _ = tx
-                        .send(Ok(ProxyServerMsg {
-                            body: Some(proxy_server_msg::Body::OpenResult(ProxyOpenResult {
-                                ok: false,
-                                error: e.to_string(),
-                                quic_data_plane: false,
-                                quic_host: String::new(),
-                                quic_port: 0,
-                                data_plane_ticket: Vec::new(),
-                            })),
-                        }))
-                        .await;
-                    return;
-                }
-                Ok(Ok(s)) => s,
+                Ok(s) => s,
             };
 
             if tx
@@ -3031,39 +3248,9 @@ impl DeployService for DeployServiceImpl {
             const MAX_PROXY_CHUNK: usize = 256 * 1024;
             let (mut tcp_read, mut tcp_write) = tcp.into_split();
 
-            struct ActiveTracker {
-                last: Option<Instant>,
-                idle: Duration,
-                accum_ms: u64,
-            }
-            impl ActiveTracker {
-                fn new(idle_secs: u64) -> Self {
-                    Self {
-                        last: None,
-                        idle: Duration::from_secs(idle_secs.max(1)),
-                        accum_ms: 0,
-                    }
-                }
-                fn bump(&mut self) {
-                    let now = Instant::now();
-                    if let Some(prev) = self.last {
-                        let g = now.saturating_duration_since(prev);
-                        if g <= self.idle {
-                            self.accum_ms += g.as_millis() as u64;
-                        }
-                    }
-                    self.last = Some(now);
-                }
-            }
-
-            let idle_secs = managed_clone
-                .as_ref()
-                .map(|(_, p)| p.idle_timeout_sec())
-                .unwrap_or(60);
-            let active = Arc::new(StdMutex::new(ActiveTracker::new(idle_secs)));
-            let active_in = active.clone();
-            let active_out = active.clone();
-            let active_end = active;
+            let session_active_in = session_active_raw.clone();
+            let session_active_out = session_active_raw.clone();
+            let session_active_end = session_active_raw;
 
             let mut checkpoint_jh: Option<tokio::task::JoinHandle<()>> = None;
             let mut checkpoint_shut: Option<tokio::sync::watch::Sender<bool>> = None;
@@ -3072,10 +3259,6 @@ impl DeployService for DeployServiceImpl {
                     cp.clone(),
                     bytes_in.clone(),
                     bytes_out.clone(),
-                    {
-                        let active_c = active_end.clone();
-                        move || active_c.lock().map(|a| a.accum_ms).unwrap_or(0)
-                    },
                 );
                 checkpoint_jh = Some(jh);
                 checkpoint_shut = Some(tx);
@@ -3096,10 +3279,6 @@ impl DeployService for DeployServiceImpl {
             let base_out = managed_clone
                 .as_ref()
                 .map(|(r, _)| r.bytes_out.max(0) as u64)
-                .unwrap_or(0);
-            let base_active_ms = managed_clone
-                .as_ref()
-                .map(|(r, _)| r.active_ms.max(0) as u64)
                 .unwrap_or(0);
 
             let bin_count = bytes_in.clone();
@@ -3127,8 +3306,8 @@ impl DeployService for DeployServiceImpl {
                             bin_count.fetch_add(data.len() as u64, Ordering::Relaxed);
                             let mut traffic_exceeded = false;
                             let mut budget_exceeded = false;
-                            if let Ok(mut a) = active_in.lock() {
-                                a.bump();
+                            if let Some(ref sa) = session_active_in {
+                                sa.bump();
                                 if let Some(ref pol) = policy_for_t_in {
                                     let bi = base_in + bin_count.load(Ordering::Relaxed);
                                     let bo = base_out + bytes_out_in.load(Ordering::Relaxed);
@@ -3137,8 +3316,8 @@ impl DeployService for DeployServiceImpl {
                                     if !traffic_exceeded {
                                         budget_exceeded = proxy_session::active_time_budget_exceeded(
                                             pol,
-                                            base_active_ms,
-                                            a.accum_ms,
+                                            sa.total_ms(),
+                                            0,
                                         );
                                     }
                                 }
@@ -3152,7 +3331,7 @@ impl DeployService for DeployServiceImpl {
                             if budget_exceeded {
                                 let _ = tcp_write.shutdown().await;
                                 return Err(Status::resource_exhausted(
-                                    "proxy session active time budget exhausted",
+                                    proxy_session::ACTIVE_TIME_EXHAUSTED_TUNNEL,
                                 ));
                             }
                             if let Err(e) = tcp_write.write_all(&data).await {
@@ -3192,16 +3371,16 @@ impl DeployService for DeployServiceImpl {
                         Ok(n) => {
                             bout_count.fetch_add(n as u64, Ordering::Relaxed);
                             let mut budget_exceeded = false;
-                            if let Ok(mut a) = active_out.lock() {
-                                a.bump();
+                            if let Some(ref sa) = session_active_out {
+                                sa.bump();
                                 if let Some(ref pol) = policy_out {
                                     let bi = base_in_out + bytes_in_out.load(Ordering::Relaxed);
                                     let bo = base_out_out + bout_count.load(Ordering::Relaxed);
                                     let _ = proxy_session::check_traffic_limits(pol, bi, bo);
                                     budget_exceeded = proxy_session::active_time_budget_exceeded(
                                         pol,
-                                        base_active_ms,
-                                        a.accum_ms,
+                                        sa.total_ms(),
+                                        0,
                                     );
                                 }
                             }
@@ -3209,7 +3388,7 @@ impl DeployService for DeployServiceImpl {
                                 let _ = tx_out
                                     .send(Ok(ProxyServerMsg {
                                         body: Some(proxy_server_msg::Body::Error(
-                                            "proxy session active time budget exhausted".into(),
+                                            proxy_session::ACTIVE_TIME_EXHAUSTED_TUNNEL.into(),
                                         )),
                                     }))
                                     .await;
@@ -3262,9 +3441,9 @@ impl DeployService for DeployServiceImpl {
 
             let bi = bytes_in.load(Ordering::Relaxed);
             let bo = bytes_out.load(Ordering::Relaxed);
-            let active_ms_u64 = active_end
-                .lock()
-                .map(|a| a.accum_ms)
+            let active_ms_u64 = session_active_end
+                .as_ref()
+                .map(|sa| sa.total_ms())
                 .unwrap_or(0);
 
             if let Some(ref cp) = managed_checkpoint_raw {
@@ -3557,7 +3736,7 @@ impl DeployService for DeployServiceImpl {
             register_authenticated_client(&request, &meta);
         }
 
-        let pk = meta
+        let _pk = meta
             .get(META_PUBKEY)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| Status::unauthenticated("missing pubkey"))?;
@@ -3565,14 +3744,14 @@ impl DeployService for DeployServiceImpl {
         let pk_stored = if let Some(ref r) = inner.recipient_client_pubkey_b64 {
             let t = r.trim();
             if t.is_empty() {
-                pk.to_string()
+                String::new()
             } else {
                 let vk = parse_verifying_key_b64(t)
                     .map_err(|e| Status::invalid_argument(format!("invalid recipient pubkey: {e}")))?;
                 raw_pubkey_b64_url(&vk.to_bytes())
             }
         } else {
-            pk.to_string()
+            String::new()
         };
 
         let policy = inner.policy.clone().unwrap_or_default();
@@ -3581,6 +3760,10 @@ impl DeployService for DeployServiceImpl {
             return Err(Status::permission_denied("outside access schedule"));
         }
         let policy_json = proxy_session::policy_json_from_proto(&policy)?;
+        let policy_json = proxy_session::merge_client_settings_into_policy_json(
+            &policy_json,
+            inner.client_settings_json.as_deref(),
+        )?;
         let expires_at = proxy_session::expires_at_from_policy(&policy, now);
 
         let (wire_mode, wire_json_owned) = validate_inbound_wire(
@@ -3600,12 +3783,30 @@ impl DeployService for DeployServiceImpl {
         rand::thread_rng().fill_bytes(&mut sub_raw);
         let subscription_token = hex::encode(sub_raw);
 
+        let catalog_slug = deploy_core::catalog_names::random_catalog_slug();
+        let mut public_id = deploy_core::catalog_names::generate_public_id();
+        for _ in 0..8 {
+            if db
+                .fetch_grpc_proxy_session_by_public_id(&public_id)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+                .is_none()
+            {
+                break;
+            }
+            public_id = deploy_core::catalog_names::generate_public_id();
+        }
+        let catalog_item_base = public_id.clone();
+
         let session_id = db
             .insert_grpc_proxy_session(
                 pk_stored.as_str(),
                 inner.board_label.as_str(),
                 &token_hash,
                 subscription_token.as_str(),
+                public_id.as_str(),
+                catalog_slug.as_str(),
+                catalog_item_base.as_str(),
                 expires_at,
                 &policy_json,
                 wire_mode,
@@ -3637,6 +3838,9 @@ impl DeployService for DeployServiceImpl {
             status: "ok".to_string(),
             subscription_token: Some(subscription_token),
             subscription_url,
+            public_id: Some(public_id),
+            catalog_slug: Some(catalog_slug),
+            catalog_item_base: Some(catalog_item_base),
         }))
     }
 
@@ -3798,10 +4002,22 @@ impl DeployService for DeployServiceImpl {
             register_authenticated_client(&request, &meta);
         }
 
-        let pk = meta
+        let _caller_pk = meta
             .get(META_PUBKEY)
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| Status::unauthenticated("missing pubkey"))?;
+
+        // UpdateSettings is invoked by control-api (signed admin peer), not the VPN client.
+        // Match the session row by id and use its stored owner pubkey (may be empty until claim).
+        let row = db
+            .fetch_grpc_proxy_session_by_id_only(&inner.session_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let row = row.ok_or_else(|| Status::not_found("session not found"))?;
+        if row.revoked {
+            return Err(Status::not_found("session revoked"));
+        }
+        let owner_pk = row.client_pubkey_b64.as_str();
 
         let policy = inner.policy.clone().unwrap_or_default();
         let now = chrono::Utc::now();
@@ -3809,6 +4025,10 @@ impl DeployService for DeployServiceImpl {
             return Err(Status::permission_denied("outside access schedule"));
         }
         let policy_json = proxy_session::policy_json_from_proto(&policy)?;
+        let policy_json = proxy_session::merge_client_settings_into_policy_json(
+            &policy_json,
+            inner.client_settings_json.as_deref(),
+        )?;
         let expires_at = proxy_session::expires_at_from_policy(&policy, now);
 
         let update_wire = inner.wire_mode.is_some() || inner.wire_config_json.is_some();
@@ -3829,7 +4049,7 @@ impl DeployService for DeployServiceImpl {
         let n = db
             .update_grpc_proxy_session_policy(
                 &inner.session_id,
-                pk,
+                owner_pk,
                 &policy_json,
                 expires_at,
                 update_wire,
@@ -4523,5 +4743,29 @@ port = 8088
             still.is_empty(),
             "expected port {port} free after drop, still busy: {still:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_stop_cmd_for_release_executes_manifest_stop() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let rel = root.join("releases").join("v1");
+        std::fs::create_dir_all(&rel).expect("mkdir");
+        let marker = rel.join("stopped.marker");
+        std::fs::write(
+            rel.join("pirate.toml"),
+            format!(
+                r#"[project]
+name = "p1"
+
+[stop]
+cmd = "touch {}"
+"#,
+                marker.display()
+            ),
+        )
+        .expect("write manifest");
+        run_stop_cmd_for_release(root, "v1").await.expect("stop cmd");
+        assert!(marker.is_file(), "stop.cmd should create marker file");
     }
 }

@@ -526,6 +526,13 @@ if [[ -f "$BIN_LOCAL/stack-tun-api" ]]; then
   chown pirate:pirate /var/lib/pirate/stack-tun-api
   chmod 0750 /var/lib/pirate/stack-tun-api
 fi
+if [[ -f "$BIN_LOCAL/ingress-manager" ]]; then
+  echo "==> ingress-manager — бинарь и sing-box unit (по умолчанию выключен; включение — в дашборде «Сервисы» → sing-box ingress)"
+  install -m 0755 "$BIN_LOCAL/ingress-manager" /usr/local/bin/ingress-manager
+  mkdir -p /etc/sing-box/certs
+  chmod 750 /etc/sing-box /etc/sing-box/certs
+  chown root:pirate /etc/sing-box /etc/sing-box/certs 2>/dev/null || true
+fi
 
 if [[ -f "$SCRIPT_DIR/server-stack-manifest.json" ]]; then
   echo "==> server-stack manifest -> /var/lib/pirate (release metadata for GetServerStackInfo)"
@@ -585,7 +592,7 @@ umask 077
   cat <<EOF
 DEPLOY_SQLITE_URL=${DEPLOY_SQLITE_URL}
 DEPLOY_ROOT=/var/lib/pirate/deploy
-GRPC_ENDPOINT=http://[::1]:50051
+GRPC_ENDPOINT=http://127.0.0.1:50052
 CONTROL_API_PORT=8080
 RUST_LOG=info
 CONTROL_API_BIND=127.0.0.1
@@ -605,7 +612,12 @@ EOF
     echo "$POSTGRES_EXPLORER_LINE"
   fi
   if [[ -n "$pirate_DOMAIN" ]]; then
-    echo "DEPLOY_GRPC_PUBLIC_URL=http://${pirate_DOMAIN}:50051"
+    _PD="${pirate_DOMAIN#www.}"
+    echo "DEPLOY_GRPC_PUBLIC_URL=http://${_PD}:50051"
+    if [[ "$pirate_UI" == "1" ]]; then
+      echo "DEPLOY_CONTROL_API_PUBLIC_URL=https://${_PD}"
+      echo "CONTROL_API_CORS_ORIGINS=http://${_PD},http://www.${_PD},https://${_PD},https://www.${_PD}"
+    fi
   else
     echo "DEPLOY_GRPC_PUBLIC_URL=http://${pirate_PUBLIC_IP:-127.0.0.1}:50051"
   fi
@@ -621,6 +633,9 @@ if [[ -f "$SYSTEMD_SRC/pirate-stack-tun-api.service" ]] && [[ -f /usr/local/bin/
   if [[ -f "$SCRIPT_DIR/pirate-ensure-stack-tun-env.sh" ]]; then
     bash "$SCRIPT_DIR/pirate-ensure-stack-tun-env.sh"
   fi
+fi
+if [[ -f "$SYSTEMD_SRC/pirate-sing-box.service" ]] && [[ -f /usr/local/bin/ingress-manager ]]; then
+  install -m 0644 "$SYSTEMD_SRC/pirate-sing-box.service" /etc/systemd/system/pirate-sing-box.service
 fi
 if [[ -f /usr/local/bin/pirate-host-agent ]] && [[ -f "$SYSTEMD_SRC/pirate-host-agent.service" ]]; then
   install -m 0644 "$SYSTEMD_SRC/pirate-host-agent.service" /etc/systemd/system/pirate-host-agent.service
@@ -651,6 +666,10 @@ if [[ -f /etc/systemd/system/pirate-stack-tun-api.service ]] && [[ -f /usr/local
   echo "==> pirate-stack-tun-api: по умолчанию выключен (остановить, если было включено ранее)"
   systemctl disable --now pirate-stack-tun-api.service 2>/dev/null || true
 fi
+if [[ -f /etc/systemd/system/pirate-sing-box.service ]] && [[ -f /usr/local/bin/ingress-manager ]]; then
+  echo "==> pirate-sing-box: по умолчанию выключен (остановить, если было включено ранее)"
+  systemctl disable --now pirate-sing-box.service 2>/dev/null || true
+fi
 
 if [[ "$pirate_NGINX" == "1" ]]; then
   echo "==> nginx"
@@ -665,8 +684,17 @@ if [[ "$pirate_NGINX" == "1" ]]; then
       else
         SERVER_NAMES="$pirate_DOMAIN www.$pirate_DOMAIN"
       fi
-      sed "s|__pirate_SERVER_NAMES__|${SERVER_NAMES}|g" \
-        "$NGINX_SRC/nginx-pirate-site-domain.conf.in" >/etc/nginx/sites-available/pirate
+      PRIMARY_DOMAIN="${pirate_DOMAIN#www.}"
+      if [[ -f "/etc/letsencrypt/live/${PRIMARY_DOMAIN}/fullchain.pem" ]] \
+        && [[ -f "$NGINX_SRC/nginx-pirate-site-domain-https.conf.in" ]]; then
+        NGINX_TEMPLATE="$NGINX_SRC/nginx-pirate-site-domain-https.conf.in"
+        echo "nginx: найден TLS-сертификат — vhost с HTTPS :443"
+      else
+        NGINX_TEMPLATE="$NGINX_SRC/nginx-pirate-site-domain.conf.in"
+      fi
+      sed -e "s|__pirate_SERVER_NAMES__|${SERVER_NAMES}|g" \
+          -e "s|__pirate_PRIMARY_DOMAIN__|${PRIMARY_DOMAIN}|g" \
+        "$NGINX_TEMPLATE" >/etc/nginx/sites-available/pirate
       chmod 0644 /etc/nginx/sites-available/pirate
     else
       install -m 0644 "$NGINX_SRC/nginx-pirate-site.conf" /etc/nginx/sites-available/pirate
@@ -743,7 +771,13 @@ else
 fi
 if [[ "$pirate_NGINX" == "1" ]] && [[ "$pirate_UI" == "1" ]]; then
   if [[ -n "$pirate_DOMAIN" ]]; then
-    echo "  UI:        http://${pirate_DOMAIN}/"
+    _PD_UI="${pirate_DOMAIN#www.}"
+    if [[ -f "/etc/letsencrypt/live/${_PD_UI}/fullchain.pem" ]]; then
+      echo "  UI:        https://${_PD_UI}/"
+    else
+      echo "  UI:        http://${pirate_DOMAIN}/  (после certbot — https://${_PD_UI}/)"
+    fi
+    echo "  CORS:      CONTROL_API_CORS_ORIGINS в /etc/pirate-deploy.env (или sudo pirate-ensure-cors-origins.sh)"
   else
     _ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
     echo "  UI:        http://${_ip}:80/"

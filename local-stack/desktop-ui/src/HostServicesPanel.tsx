@@ -51,6 +51,7 @@ function sortCategoryIds(ids: string[]): string[] {
  */
 function mergeWithUiServicePlaceholders(
   raw: HostServiceRow[] | undefined,
+  dispatchScriptPresent: boolean,
   t: (ru: string, en: string) => string,
 ): HostServiceRow[] {
   const list = raw ? [...raw] : [];
@@ -92,6 +93,7 @@ function mergeWithUiServicePlaceholders(
     });
   }
   if (!have.has("stack_tun_api")) {
+    const canTryInstall = dispatchScriptPresent;
     list.push({
       id: "stack_tun_api",
       display_name: "Stack tunnel API",
@@ -99,11 +101,34 @@ function mergeWithUiServicePlaceholders(
       installed: false,
       version: null,
       running: null,
-      systemd_unit: null,
-      actions: "none",
+      systemd_unit: canTryInstall ? "pirate-stack-tun-api" : null,
+      actions: canTryInstall ? "install" : "none",
       notes: t(
         "В ответе API нет stack-tun-api: обновите server-stack (control-api/deploy-control) на хосте.",
         "Stack tunnel API is missing from host-services — update server-stack (control-api/deploy-control) on the host.",
+      ),
+      synthetic: true,
+      runtime_configurable: false,
+    });
+  }
+  if (!have.has("sing_box_ingress")) {
+    const canTryInstall = dispatchScriptPresent;
+    list.push({
+      id: "sing_box_ingress",
+      display_name: "sing-box ingress",
+      category: "tunnel",
+      installed: false,
+      version: null,
+      running: null,
+      systemd_unit: canTryInstall ? "pirate-sing-box" : null,
+      actions: canTryInstall ? "install" : "none",
+      notes: t(
+        canTryInstall
+          ? "API ещё не знает sing_box_ingress (старый control-api). Можно нажать «Включить» — сработает, если OTA уже обновил pirate-host-service.sh и ingress-manager. Иначе: загрузите server-stack OTA и выполните на сервере: sudo systemctl restart control-api"
+          : "Нет pirate-host-service.sh на сервере. Сначала обновите server-stack (OTA или install.sh), затем перезапустите control-api.",
+        canTryInstall
+          ? "API does not list sing_box_ingress yet (old control-api). Try Enable if OTA already updated pirate-host-service.sh and ingress-manager. Otherwise upload server-stack OTA and run on the host: sudo systemctl restart control-api"
+          : "pirate-host-service.sh missing on the server. Update server-stack (OTA or install.sh) first, then restart control-api.",
       ),
       synthetic: true,
       runtime_configurable: false,
@@ -122,7 +147,7 @@ export function HostServicesPanel({ sessionOk }: { sessionOk: boolean }) {
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   /** install | remove — for progress label only */
-  const [busyKind, setBusyKind] = useState<"install" | "remove" | null>(null);
+  const [busyKind, setBusyKind] = useState<"install" | "remove" | "restart" | null>(null);
   const [out, setOut] = useState<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   /** "all" or backend `category` string (e.g. runtime, database). */
@@ -139,15 +164,20 @@ export function HostServicesPanel({ sessionOk }: { sessionOk: boolean }) {
       database: tr("Базы данных", "Databases"),
       storage: tr("Хранилище (SMB, MinIO…)", "Storage (SMB, MinIO…)"),
       search: tr("Поиск (Meilisearch)", "Search (Meilisearch)"),
-      tunnel: tr("Туннели (stack-tun-api)", "Tunnels (stack-tun-api)"),
+      tunnel: tr("Туннели (stack-tun, sing-box…)", "Tunnels (stack-tun, sing-box…)"),
       mail: tr("Почта", "Mail"),
     };
     return m[c] ?? cat;
   };
 
   const mergedServices = useMemo(
-    () => mergeWithUiServicePlaceholders(data?.services, (ru, en) => (language === "ru" ? ru : en)),
-    [data?.services, language],
+    () =>
+      mergeWithUiServicePlaceholders(
+        data?.services,
+        data?.dispatch_script_present ?? false,
+        (ru, en) => (language === "ru" ? ru : en),
+      ),
+    [data?.services, data?.dispatch_script_present, language],
   );
 
   const distinctCategories = useMemo(() => {
@@ -212,7 +242,15 @@ export function HostServicesPanel({ sessionOk }: { sessionOk: boolean }) {
     } catch (e) {
       const msg = String(e);
       setOut(msg);
-      toast.error(tr("Ошибка установки", "Install failed"), { description: msg });
+      const hint =
+        id === "sing_box_ingress" &&
+        (msg.includes("unknown service") || msg.toLowerCase().includes("unknown service id"))
+          ? tr(
+              " control-api на сервере старый — загрузите server-stack OTA и выполните: sudo systemctl restart control-api",
+              " control-api on the server is outdated — upload server-stack OTA, then: sudo systemctl restart control-api",
+            )
+          : "";
+      toast.error(tr("Ошибка установки", "Install failed"), { description: msg + hint });
     } finally {
       setBusyId(null);
       setBusyKind(null);
@@ -235,6 +273,27 @@ export function HostServicesPanel({ sessionOk }: { sessionOk: boolean }) {
       const msg = String(e);
       setOut(msg);
       toast.error(tr("Ошибка удаления", "Remove failed"), { description: msg });
+    } finally {
+      setBusyId(null);
+      setBusyKind(null);
+    }
+  };
+
+  const runRestart = async (id: string) => {
+    setBusyId(id);
+    setBusyKind("restart");
+    setOut(null);
+    try {
+      const r = await invoke<string>("control_api_host_service_restart", { id });
+      setOut(r);
+      toast.success(tr("Перезапущено", "Restarted"), {
+        description: r.length > 200 ? `${r.slice(0, 200)}…` : r,
+      });
+      await load();
+    } catch (e) {
+      const msg = String(e);
+      setOut(msg);
+      toast.error(tr("Ошибка перезапуска", "Restart failed"), { description: msg });
     } finally {
       setBusyId(null);
       setBusyKind(null);
@@ -435,7 +494,7 @@ export function HostServicesPanel({ sessionOk }: { sessionOk: boolean }) {
                         className={`${btnSm} border border-emerald-800/40 bg-emerald-950/30 text-emerald-100`}
                       >
                         {busyId === row.id ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-                        {row.id === "stack_tun_api"
+                        {row.id === "stack_tun_api" || row.id === "sing_box_ingress"
                           ? tr("Включить", "Enable")
                           : tr("Установить", "Install")}
                       </button>
@@ -448,9 +507,25 @@ export function HostServicesPanel({ sessionOk }: { sessionOk: boolean }) {
                         className={`${btnSm} border border-red-800/40 bg-red-950/30 text-red-100`}
                       >
                         {busyId === row.id ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-                        {row.id === "stack_tun_api"
+                        {row.id === "stack_tun_api" || row.id === "sing_box_ingress"
                           ? tr("Выключить", "Disable")
                           : tr("Удалить", "Remove")}
+                      </button>
+                    ) : null}
+                    {row.id === "sing_box_ingress" &&
+                    row.installed &&
+                    !row.synthetic &&
+                    data?.dispatch_script_present ? (
+                      <button
+                        type="button"
+                        disabled={busyId !== null}
+                        onClick={() => void runRestart(row.id)}
+                        className={`${btnSm} border border-sky-800/40 bg-sky-950/30 text-sky-100`}
+                      >
+                        {busyId === row.id && busyKind === "restart" ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : null}
+                        {tr("Перезагрузить config", "Reload config")}
                       </button>
                     ) : null}
                     {row.actions === "none" ? (
@@ -499,7 +574,12 @@ export function HostServicesPanel({ sessionOk }: { sessionOk: boolean }) {
                     "Выключить systemd-сервис stack-tun-api на хосте (оставит бинарь и unit на месте)?",
                     "Disable the stack-tun-api systemd unit on the host (binary and unit files stay installed)?",
                   )
-                : tr(
+                : confirmRemoveId === "sing_box_ingress"
+                  ? tr(
+                      "Выключить pirate-sing-box на хосте (оставит sing-box, config и сертификаты)?",
+                      "Disable pirate-sing-box on the host (sing-box binary, config, and certs stay in place)?",
+                    )
+                  : tr(
                     "Удалить пакеты этого сервиса на хосте? Для баз данных это может уничтожить данные.",
                     "Remove this service’s packages on the host? For databases this may destroy data.",
                   )}
@@ -511,7 +591,7 @@ export function HostServicesPanel({ sessionOk }: { sessionOk: boolean }) {
                 className={`${btnSm} border border-red-700/50 bg-red-950/40 text-red-100`}
                 onClick={() => void runRemove(confirmRemoveId)}
               >
-                {confirmRemoveId === "stack_tun_api"
+                {confirmRemoveId === "stack_tun_api" || confirmRemoveId === "sing_box_ingress"
                   ? tr("Выключить", "Disable")
                   : tr("Подтвердить удаление", "Confirm remove")}
               </button>

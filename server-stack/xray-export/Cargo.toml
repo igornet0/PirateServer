@@ -5,8 +5,11 @@ edition = "2021"
 description = "Build Xray client JSON from grpc_proxy_session rows (public ingress)"
 
 [dependencies]
+base64 = { workspace = true }
 deploy-db = { path = "../deploy-db" }
+ingress-config = { path = "../ingress-config" }
 serde_json = { workspace = true }
+urlencoding = "2.1"
 
 [dev-dependencies]
 chrono = { version = "0.4", features = ["clock"] }

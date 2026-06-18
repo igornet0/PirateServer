@@ -49,10 +49,30 @@ import { toast } from "sonner";
 import { Toaster } from "sonner";
 import { useDashboardTabs } from "./dashboard/useDashboardTabs";
 import { AppShell } from "./AppShell";
-import { ControlApiSessionProvider } from "./session/ControlApiSession";
+import { ControlApiSessionProvider, useControlApiSession } from "./session/ControlApiSession";
 import { OverviewContextPanel } from "./OverviewContextPanel";
 import { ProjectSwitcher } from "./ProjectSwitcher";
 import { SidebarNav, type MainTab } from "./SidebarNav";
+import { ProgressBar } from "./components/OperationProgress";
+import { deployUiPercent, paasUiPercent } from "./progress/types";
+import type { OperationProgressPayload } from "./progress/types";
+import { ensureTerminalPopoutBridge } from "./terminal/terminalSessionStore";
+import { VpnInboundsPanel } from "./VpnInboundsPanel";
+
+function TabPanelSuspense({ children }: { children: React.ReactNode }) {
+  return (
+    <React.Suspense
+      fallback={
+        <div className="flex min-h-[12rem] items-center justify-center p-8 text-sm text-slate-400">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden />
+          …
+        </div>
+      }
+    >
+      {children}
+    </React.Suspense>
+  );
+}
 
 // Heavy leaf panels are code-split: their chunk (and the editor/chart vendor
 // chunks they pull in) is only fetched the first time the panel is shown.
@@ -94,7 +114,7 @@ import {
   parseHostStatsSnapshot,
   type HostStatsSnapshot,
 } from "./host-stats-types";
-import { suggestControlApiFromGrpcUrl } from "./controlApiUrl";
+import { isHeuristic8080ControlApiBase, suggestControlApiFromGrpcUrl } from "./controlApiUrl";
 import { looksLikeInstallBundle } from "./installBundle";
 import { ModalDialog } from "./ui/ModalDialog";
 import { useCmdVarsPrompt } from "./useCmdVarsPrompt";
@@ -194,29 +214,6 @@ function formatArtifactSize(bytes: number): string {
   const gib = bytes / (1024 * 1024 * 1024);
   if (gib >= 1) return `${gib.toFixed(2)} GiB (${bytes} B)`;
   return `${bytes} B`;
-}
-
-/** Payload from Tauri `deploy-progress` (Rust `DeployProgressEvent`, camelCase). */
-type DeployProgressPayload = {
-  phase: string;
-  uploadSent?: number;
-  uploadTotal?: number;
-  /** Sub-status from desktop (resumable session, chunk retries, finalize). */
-  detail?: string;
-};
-
-function deployUiPercent(ev: DeployProgressPayload): number {
-  const p = ev.phase;
-  if (p === "prepare") return 8;
-  if (p === "archive") return 24;
-  if (p === "upload") {
-    const s = ev.uploadSent ?? 0;
-    const t = ev.uploadTotal ?? 0;
-    if (t > 0) return 30 + Math.min(62, Math.round((62 * s) / t));
-    return 34;
-  }
-  if (p === "apply") return 96;
-  return 4;
 }
 
 /** Default stack version label from bundle path: filename without `.tar.gz` (or `.tgz`). */
@@ -324,31 +321,6 @@ function grpcProcessToneFromState(stateRaw: string | undefined): {
   };
 }
 
-// -----------------------------------------------------------------------------
-// UI primitives
-// -----------------------------------------------------------------------------
-
-function ProgressBar({
-  ratio,
-  className = "",
-}: {
-  /** 0..1 */
-  ratio: number;
-  className?: string;
-}) {
-  const w = Math.min(100, Math.max(0, ratio * 100));
-  return (
-    <div
-      className={`h-2.5 w-full overflow-hidden rounded-full bg-black/25 dark:bg-white/10 ${className}`}
-    >
-      <div
-        className="h-full rounded-full bg-gradient-to-r from-red-800 via-orange-600 to-red-700 shadow-flame transition-[width] duration-500 ease-out"
-        style={{ width: `${w}%` }}
-      />
-    </div>
-  );
-}
-
 const btnBase =
   "inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600/80 focus-visible:ring-offset-2 focus-visible:ring-offset-[#050204] active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50";
 
@@ -391,13 +363,20 @@ export function Dashboard() {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     let cancelled = false;
-    void listen<DeployProgressPayload>("deploy-progress", (event) => {
-      if (!deployingRef.current) return;
+    void listen<OperationProgressPayload>("deploy-progress", (event) => {
       const ev = event.payload;
-      setDeployPhaseKey(ev.phase);
       const d = ev.detail?.trim();
-      setDeployPhaseDetail(d ? d : null);
-      setDeployProgress(deployUiPercent(ev));
+      const deployPct = deployUiPercent(ev);
+      if (deployingRef.current) {
+        setDeployPhaseKey(ev.phase);
+        setDeployPhaseDetail(d ? d : null);
+        setDeployProgress(deployPct);
+      }
+      if (paasBusyRef.current) {
+        setPaasPhaseKey("deploy");
+        setPaasPhaseDetail(d ? d : null);
+        setPaasProgress(paasUiPercent({ phase: "deploy" }, deployPct));
+      }
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
@@ -410,6 +389,36 @@ export function Dashboard() {
 
   const [paasMsg, setPaasMsg] = useState<string | null>(null);
   const [paasBusy, setPaasBusy] = useState(false);
+  const [paasProgress, setPaasProgress] = useState(0);
+  const [paasPhaseKey, setPaasPhaseKey] = useState<string | null>(null);
+  const [paasPhaseDetail, setPaasPhaseDetail] = useState<string | null>(null);
+  const paasBusyRef = useRef(false);
+
+  useEffect(() => {
+    paasBusyRef.current = paasBusy;
+  }, [paasBusy]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<OperationProgressPayload>("paas-progress", (event) => {
+      if (!paasBusyRef.current) return;
+      const ev = event.payload;
+      setPaasPhaseKey(ev.phase);
+      if (ev.phase !== "deploy") {
+        setPaasPhaseDetail(ev.label ?? null);
+        setPaasProgress(paasUiPercent(ev));
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   const [registryRefreshKey, setRegistryRefreshKey] = useState(0);
   const bumpRegistryRefresh = useCallback(() => {
@@ -483,6 +492,14 @@ export function Dashboard() {
         const p = normalizeGrpcUrl(prev);
         const h = normalizeGrpcUrl(hint);
         if (p === h) return prev;
+        if (
+          prev.trim() &&
+          isHeuristic8080ControlApiBase(prev, live.endpoint) &&
+          h.startsWith("https://")
+        ) {
+          return hint;
+        }
+        if (prev.trim() !== "") return prev;
         return hint;
       });
       return;
@@ -611,6 +628,9 @@ export function Dashboard() {
     void init();
   }, [init]);
 
+  useEffect(() => {
+    void ensureTerminalPopoutBridge();
+  }, []);
 
   const runPirateCliInstall = useCallback(
     async (systemWide: boolean, info: PirateCliPathInfo | null) => {
@@ -1014,15 +1034,22 @@ export function Dashboard() {
       return;
     }
     setPaasBusy(true);
+    setPaasProgress(4);
+    setPaasPhaseKey("prepare");
+    setPaasPhaseDetail(null);
     setPaasMsg(`${label}…`);
     try {
       const out = await fn();
       setPaasMsg(typeof out === "string" ? out : `${label} ${t("auto.Dashboard_tsx.6")}`);
+      setPaasProgress(100);
       opts?.onSuccess?.();
     } catch (e) {
       setPaasMsg(String(e));
     } finally {
       setPaasBusy(false);
+      setPaasPhaseKey(null);
+      setPaasPhaseDetail(null);
+      setTimeout(() => setPaasProgress(0), 800);
     }
   };
 
@@ -1242,6 +1269,38 @@ export function Dashboard() {
   /** Anchor for modals that should dim only the workspace column (not the left sidebar). */
   const [workspacePortalEl, setWorkspacePortalEl] = useState<HTMLDivElement | null>(null);
 
+  const grpcConnected = Boolean(endpoint && grpcLive && !grpcErr);
+
+  const onOpenBookmarkConnect = useCallback(() => {
+    if (!endpoint) {
+      toast.error(t("vpn.noActiveBookmark"));
+      setMainTab("connections");
+      return;
+    }
+    const active = bookmarks.find(
+      (b) => normalizeGrpcUrl(b.url) === normalizeGrpcUrl(endpoint),
+    );
+    if (!active) {
+      toast.error(t("vpn.noActiveBookmark"));
+      setMainTab("connections");
+      return;
+    }
+    setServerSettingsBookmark(active);
+  }, [endpoint, bookmarks, setMainTab, t]);
+
+  function DashboardSidebarNav({
+    tab,
+    onTabChange,
+  }: {
+    tab: MainTab;
+    onTabChange: (t: MainTab) => void;
+  }) {
+    const { sessionActive } = useControlApiSession();
+    return (
+      <SidebarNav mainTab={tab} onTab={onTabChange} vpnSessionActive={sessionActive} />
+    );
+  }
+
   return (
     <>
       <React.Suspense
@@ -1287,7 +1346,7 @@ export function Dashboard() {
                 </div>
               </div>
             </div>
-            <SidebarNav mainTab={mainTab} onTab={setMainTab} />
+            <DashboardSidebarNav tab={mainTab} onTabChange={setMainTab} />
             <ProjectSwitcher
               refreshKey={registryRefreshKey}
               currentDeployDir={deployDir}
@@ -1355,6 +1414,7 @@ export function Dashboard() {
             >
               <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
                 {mainTab === "projects" ? (
+                  <TabPanelSuspense>
                   <ProjectsPanel
                     deployDir={deployDir}
                     deployVersion={deployVersion}
@@ -1365,6 +1425,9 @@ export function Dashboard() {
                     deployMsg={deployMsg}
                     deployCancelRequested={deployCancelRequested}
                     paasBusy={paasBusy}
+                    paasProgress={paasProgress}
+                    paasPhaseKey={paasPhaseKey}
+                    paasPhaseDetail={paasPhaseDetail}
                     paasMsg={paasMsg}
                     endpoint={endpoint}
                     onSetDeployVersion={setDeployVersion}
@@ -1388,6 +1451,7 @@ export function Dashboard() {
                       void refreshToolchain();
                     }}
                   />
+                  </TabPanelSuspense>
                 ) : (
                   <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 md:px-6">
                     {mainTab === "overview" ? (
@@ -1478,32 +1542,57 @@ export function Dashboard() {
                           </button>
                         </div>
                       </section>
-                      <ServerProjectsOverview
-                        grpcEndpoint={endpoint}
-                        controlApiBase={controlApiInput}
-                        serverControlApiPublic={grpcLive?.controlApiHttpUrl?.trim() || null}
-                        serverControlApiDirect={grpcLive?.controlApiHttpUrlDirect?.trim() || null}
-                        modalPortalEl={workspacePortalEl}
-                        onOpenConnectionSettings={() => setMainTab("connections")}
-                        onOpenProjectDeploy={() => setMainTab("projects")}
-                      />
-                      <div className="mt-6 flex flex-col gap-6">
-                        <HostMetricsPanel
-                          metrics={metrics}
-                          metricsLoading={metricsLoading}
-                          metricsErr={metricsErr}
-                          useMockMetrics={useMockMetrics}
-                          onLoad={() => void loadMetrics()}
-                          endpoint={endpoint}
-                          seriesBaseUrl={controlApiInput.trim() || null}
+                      <TabPanelSuspense>
+                        <ServerProjectsOverview
+                          grpcEndpoint={endpoint}
+                          controlApiBase={controlApiInput}
+                          serverControlApiPublic={grpcLive?.controlApiHttpUrl?.trim() || null}
+                          serverControlApiDirect={grpcLive?.controlApiHttpUrlDirect?.trim() || null}
+                          modalPortalEl={workspacePortalEl}
+                          onOpenConnectionSettings={() => setMainTab("connections")}
+                          onOpenProjectDeploy={() => setMainTab("projects")}
                         />
-                        <DisplayStreamPanel />
+                      </TabPanelSuspense>
+                      <div className="mt-6 flex flex-col gap-6">
+                        <TabPanelSuspense>
+                          <HostMetricsPanel
+                            metrics={metrics}
+                            metricsLoading={metricsLoading}
+                            metricsErr={metricsErr}
+                            useMockMetrics={useMockMetrics}
+                            onLoad={() => void loadMetrics()}
+                            endpoint={endpoint}
+                            seriesBaseUrl={controlApiInput.trim() || null}
+                          />
+                        </TabPanelSuspense>
+                        <TabPanelSuspense>
+                          <DisplayStreamPanel />
+                        </TabPanelSuspense>
                       </div>
                     </>
                     ) : null}
-                    {mainTab === "internet" ? <InternetTrafficPanel /> : null}
-                    {mainTab === "tunnels" ? <StackTunnelsPanel /> : null}
-                    {mainTab === "storage" ? <StoragePanel /> : null}
+                    {mainTab === "internet" ? (
+                      <TabPanelSuspense>
+                        <InternetTrafficPanel />
+                      </TabPanelSuspense>
+                    ) : null}
+                    {mainTab === "vpn" ? (
+                      <VpnInboundsPanel
+                        grpcConnected={grpcConnected}
+                        onGoConnections={() => setMainTab("connections")}
+                        onOpenBookmarkConnect={onOpenBookmarkConnect}
+                      />
+                    ) : null}
+                    {mainTab === "tunnels" ? (
+                      <TabPanelSuspense>
+                        <StackTunnelsPanel />
+                      </TabPanelSuspense>
+                    ) : null}
+                    {mainTab === "storage" ? (
+                      <TabPanelSuspense>
+                        <StoragePanel />
+                      </TabPanelSuspense>
+                    ) : null}
                     {mainTab === "connection" ? (
                       <section
                         className="rounded-lg border border-border-subtle bg-panel p-5 shadow-card transition"
@@ -2315,15 +2404,19 @@ export function Dashboard() {
       ) : null}
 
       {serverSettingsBookmark ? (
-        <ServerBookmarkSettingsModal
-          open
-          onClose={() => setServerSettingsBookmark(null)}
-          bookmark={serverSettingsBookmark}
-          activeEndpoint={endpoint}
-          savedControlApiBase={controlApiInput}
-          onBookmarkRenamed={loadBookmarks}
-          hostUiBundled={serverSettingsHostUiBundled}
-        />
+        <TabPanelSuspense>
+          <ServerBookmarkSettingsModal
+            open
+            onClose={() => setServerSettingsBookmark(null)}
+            bookmark={serverSettingsBookmark}
+            activeEndpoint={endpoint}
+            savedControlApiBase={controlApiInput}
+            serverControlApiPublic={grpcLive?.controlApiHttpUrl?.trim() || null}
+            serverControlApiDirect={grpcLive?.controlApiHttpUrlDirect?.trim() || null}
+            onBookmarkRenamed={loadBookmarks}
+            hostUiBundled={serverSettingsHostUiBundled}
+          />
+        </TabPanelSuspense>
       ) : null}
 
       {/* Modal: server stack update */}

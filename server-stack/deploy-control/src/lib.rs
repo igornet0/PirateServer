@@ -33,7 +33,8 @@ pub use host_services::{
     collect_host_service_runtime_config, collect_host_services, filter_host_service_install_env,
     format_host_service_env_file, host_service_action_via_sudo, host_service_apply_runtime_via_sudo,
     host_service_id_allowed, host_service_restart_runtime_via_sudo, host_service_show_runtime_via_sudo,
-    parse_host_service_env_file, HOST_SERVICE_IDS,
+    parse_host_service_env_file, reload_singbox_ingress, try_ingress_reload_if_enabled,
+    IngressReloadOutcome, HOST_SERVICE_IDS,
 };
 pub use nginx::{
     apply_nginx_inventory_file_put, apply_nginx_put, apply_nginx_site_via_sudo,
@@ -50,7 +51,10 @@ pub use nginx_probe::{
 pub use nginx_universal::{
     apply_nginx_universal_action, collect_nginx_sites, preflight_nginx, write_nginx_path_via_sudo_tee,
 };
-pub use service::{ControlError, ControlPlane};
+pub use service::{
+    ControlError, ControlPlane, CreateProxyInvitationResult, RevokeProxyInvitationResult,
+    UpdateProxyInvitationResult,
+};
 pub use pirate_storage::{
     commit_uploaded_temp_file, create_folder, extract_archive, is_supported_archive_name, list_tree,
     normalize_rel_path, remove_dir, remove_file, rename_path, resolve_existing_path, resolve_path,

@@ -3,8 +3,8 @@
 use crate::connection::{load_endpoint, load_project_id, load_signing_key_for_endpoint};
 use deploy_client::internet_proxy::{
     default_settings_path, init_global_settings, load_settings_from_path, run_board,
-    ConnectionManager, DefaultRulesPaths, ProxyTraceBuffer, ProxyTraceEntry, SettingsFile,
-    SettingsSnapshot,
+    run_singbox_tunnel, board_grpc_traffic_base, resolve_board_endpoint, ConnectionManager,
+    DefaultRulesPaths, ProxyTraceBuffer, ProxyTraceEntry, SettingsFile, SettingsSnapshot,
 };
 use deploy_client::internet_proxy::{
     read_rule_bundle_file, serialize_rule_bundle_json, validate_default_rules_json, RuleBundleEdit,
@@ -41,6 +41,7 @@ pub struct BoardRulesForm {
 }
 
 static BOARD_TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+static PROXY_MODE: Mutex<String> = Mutex::new(String::new());
 static PROXY_TRACE: Mutex<Option<Arc<ProxyTraceBuffer>>> = Mutex::new(None);
 static PROXY_RUNTIME: Mutex<Option<Arc<tokio::runtime::Runtime>>> = Mutex::new(None);
 static SETTINGS_SNAPSHOT: Mutex<Option<Arc<parking_lot::RwLock<SettingsSnapshot>>>> =
@@ -73,6 +74,8 @@ pub fn default_listen_addr() -> &'static str {
 #[serde(rename_all = "camelCase")]
 pub struct InternetProxyStatus {
     pub running: bool,
+    /// `singbox` (default) or `connect` (legacy HTTP proxy).
+    pub mode: String,
     pub listen: String,
     pub last_error: Option<String>,
 }
@@ -86,19 +89,27 @@ pub fn internet_proxy_status() -> InternetProxyStatus {
         .as_ref()
         .map(|h| !h.is_finished())
         .unwrap_or(false);
+    let mode = PROXY_MODE.lock().clone();
+    let mode = if mode.is_empty() {
+        "singbox".to_string()
+    } else {
+        mode
+    };
+    let listen = if mode == "connect" {
+        default_listen_addr().to_string()
+    } else {
+        "tun".to_string()
+    };
     InternetProxyStatus {
         running,
-        listen: default_listen_addr().to_string(),
+        mode,
+        listen,
         last_error: LAST_ERROR.lock().clone(),
     }
 }
 
-/// Start `run_board` on the shared Tokio runtime (spawned task). Requires a saved paired gRPC connection.
-pub fn internet_proxy_start(listen: Option<String>) -> Result<(), String> {
-    let listen = listen
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| default_listen_addr().to_string());
-
+/// Start sing-box TUN (default) or legacy HTTP CONNECT proxy. Requires paired gRPC connection.
+pub fn internet_proxy_start(listen: Option<String>, board_id: Option<String>) -> Result<(), String> {
     if BOARD_TASK
         .lock()
         .as_ref()
@@ -119,12 +130,24 @@ pub fn internet_proxy_start(listen: Option<String>) -> Result<(), String> {
     })?;
 
     let snap = ensure_settings_loaded()?;
+    let use_connect = listen.as_ref().is_some_and(|s| !s.trim().is_empty());
+    let mode = if use_connect {
+        "connect".to_string()
+    } else {
+        "singbox".to_string()
+    };
+    let listen_addr = listen
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_listen_addr().to_string());
+
     let pool = pool();
     let project = load_project_id();
     let conn_url = endpoint.clone();
-    let grpc_ep = endpoint.clone();
+    let raw_ep = endpoint.clone();
+    let board_label = board_id.unwrap_or_default();
 
     *LAST_ERROR.lock() = None;
+    *PROXY_MODE.lock() = mode.clone();
 
     let trace = Arc::new(ProxyTraceBuffer::new(400));
     *PROXY_TRACE.lock() = Some(trace.clone());
@@ -137,21 +160,51 @@ pub fn internet_proxy_start(listen: Option<String>) -> Result<(), String> {
     );
     let handle = {
         let rt2 = rt.clone();
+        let mode_run = mode.clone();
         rt2.spawn(async move {
-            if let Err(e) = run_board(
-                &listen,
-                &grpc_ep,
-                &conn_url,
-                &sk,
-                &project,
-                "",
-                snap,
-                pool,
-                None,
-                Some(trace),
-            )
-            .await
-            {
+            let grpc_raw = {
+                let snap_r = snap.read();
+                board_grpc_traffic_base(&snap_r, &board_label, &raw_ep)
+            };
+            let grpc_ep = match resolve_board_endpoint(&grpc_raw).await {
+                Ok(u) => u,
+                Err(e) => {
+                    *LAST_ERROR.lock() = Some(e);
+                    return;
+                }
+            };
+            let dns = "1.1.1.1";
+            let result = if mode_run == "connect" {
+                run_board(
+                    &listen_addr,
+                    &grpc_ep,
+                    &conn_url,
+                    &sk,
+                    &project,
+                    &board_label,
+                    snap,
+                    pool,
+                    None,
+                    Some(trace),
+                    false,
+                )
+                .await
+            } else {
+                run_singbox_tunnel(
+                    &grpc_ep,
+                    &conn_url,
+                    &sk,
+                    &project,
+                    &board_label,
+                    snap,
+                    pool,
+                    None,
+                    Some(trace),
+                    dns,
+                )
+                .await
+            };
+            if let Err(e) = result {
                 *LAST_ERROR.lock() = Some(e.to_string());
             }
         })
@@ -162,12 +215,23 @@ pub fn internet_proxy_start(listen: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Shell command to install macOS LaunchDaemon for `pirate board` (run in Terminal with sudo).
+pub fn internet_proxy_board_service_install_command() -> Result<String, String> {
+    let endpoint = load_endpoint().ok_or_else(|| "save a gRPC connection first".to_string())?;
+    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
+    let settings = format!("{home}/pirate-vpn.conf");
+    Ok(format!(
+        "./scripts/install-pirate-board-macos.sh install --url \"{endpoint}\" --settings \"{settings}\" --home \"$HOME\""
+    ))
+}
+
 /// Abort the background board task and drop the dedicated runtime.
 pub fn internet_proxy_stop() -> Result<(), String> {
     if let Some(h) = BOARD_TASK.lock().take() {
         h.abort();
     }
     PROXY_RUNTIME.lock().take();
+    *PROXY_MODE.lock() = String::new();
     Ok(())
 }
 
@@ -240,21 +304,25 @@ pub fn apply_default_rules_preset(preset: &str) -> Result<DefaultRulesPaths, Str
             block_json: Some("default-rules/anti-adw.json".into()),
             pass_json: Some("default-rules/ru-full.json".into()),
             our_json: Some("default-rules/ru-block-domain.json".into()),
+            ..Default::default()
         }),
         "anti-adw-only" => Ok(DefaultRulesPaths {
             block_json: Some("default-rules/anti-adw.json".into()),
             pass_json: None,
             our_json: None,
+            ..Default::default()
         }),
         "ru-full-only" => Ok(DefaultRulesPaths {
             block_json: None,
             pass_json: Some("default-rules/ru-full.json".into()),
             our_json: None,
+            ..Default::default()
         }),
         "ru-block-domain-only" => Ok(DefaultRulesPaths {
             block_json: None,
             pass_json: None,
             our_json: Some("default-rules/ru-block-domain.json".into()),
+            ..Default::default()
         }),
         _ => Err(format!("unknown preset: {preset}")),
     }
@@ -304,6 +372,7 @@ pub fn save_default_rules_bundles_form(form: DefaultRulesBundlesForm) -> Result<
         block_json: Some(USER_BLOCK_REL.into()),
         pass_json: Some(USER_PASS_REL.into()),
         our_json: Some(USER_OUR_REL.into()),
+        ..Default::default()
     };
     let text = serde_json::to_string_pretty(&sf).map_err(|e| e.to_string())?;
     save_settings_json(&text)

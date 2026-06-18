@@ -1,7 +1,9 @@
 //! gRPC `Channel` construction: TLS, SNI, HTTP/2 keep-alive, optional stealth metadata on requests.
 
+use crate::catalog_transport;
 use crate::settings::BoardConfig;
 use crate::tls_profile::client_tls_config;
+use crate::transport_security::normalize_tls_sni;
 use std::time::Duration;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Channel, Endpoint};
@@ -38,20 +40,27 @@ fn scheme_host_port(endpoint: &str) -> Result<(bool, String, Option<u16>), Strin
 
 /// Cache key for pooled channels: endpoint + TLS parameters that affect the handshake.
 pub fn grpc_channel_cache_key(endpoint: &str, board: &BoardConfig) -> String {
+    let catalog_ep = catalog_transport::grpc_endpoint_with_catalog(endpoint, board);
     format!(
         "{}|p={}|sni={}|ka={:?}",
-        endpoint.trim(),
+        catalog_ep.trim(),
         board.tls_profile.as_deref().unwrap_or(""),
-        board.grpc_tls_sni.as_deref().unwrap_or(""),
+        board
+            .grpc_tls_sni
+            .as_deref()
+            .map(normalize_tls_sni)
+            .filter(|s| !s.is_empty())
+            .as_deref()
+            .unwrap_or(""),
         board.grpc_keep_alive_interval_secs,
     )
 }
 
 fn tls_domain_for_endpoint(endpoint: &str, board: &BoardConfig) -> Result<String, String> {
     if let Some(s) = board.grpc_tls_sni.as_ref() {
-        let t = s.trim();
+        let t = normalize_tls_sni(s);
         if !t.is_empty() {
-            return Ok(t.to_string());
+            return Ok(t);
         }
     }
     let (_, host, _) = scheme_host_port(endpoint)?;
@@ -77,17 +86,17 @@ pub fn endpoint_channel(endpoint: &str, board: &BoardConfig) -> Result<Channel, 
         }
     }
 
-    let e = endpoint.trim();
+    let e = catalog_transport::grpc_endpoint_with_catalog(endpoint, board).trim().to_string();
     if e.is_empty() {
         return Err("empty gRPC endpoint".into());
     }
 
-    let (https, _, _) = scheme_host_port(e)?;
+    let (https, _, _) = scheme_host_port(&e)?;
     if board.stealth_mode && !https {
         return Err("stealth_mode requires https:// gRPC endpoint".into());
     }
 
-    let mut ep = Endpoint::from_shared(e.to_string()).map_err(|x| x.to_string())?;
+    let mut ep = Endpoint::from_shared(e.clone()).map_err(|x| x.to_string())?;
 
     if let Some(secs) = board.grpc_keep_alive_interval_secs {
         let d = Duration::from_secs(secs.max(1));
@@ -98,7 +107,7 @@ pub fn endpoint_channel(endpoint: &str, board: &BoardConfig) -> Result<Channel, 
     }
 
     if https {
-        let domain = tls_domain_for_endpoint(e, board)?;
+        let domain = tls_domain_for_endpoint(&e, board)?;
         let tls = client_tls_config(board).domain_name(domain);
         ep = ep.tls_config(tls).map_err(|x| x.to_string())?;
     }
@@ -119,6 +128,21 @@ pub fn apply_stealth_metadata<T>(board: &BoardConfig, req: &mut Request<T>) -> R
     let accept: MetadataValue<Ascii> =
         "application/grpc".parse().map_err(|_| "metadata accept")?;
     map.insert("accept", accept);
+    let catalog_slug = board
+        .catalog_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(catalog_transport::random_catalog_slug);
+    if let Ok(v) = catalog_slug.parse::<MetadataValue<Ascii>>() {
+        map.insert("x-catalog-name", v);
+    }
+    if let Some(item) = catalog_transport::catalog_item_id(board) {
+        if let Ok(v) = item.parse::<MetadataValue<Ascii>>() {
+            map.insert("x-catalog-item", v);
+        }
+    }
     Ok(())
 }
 

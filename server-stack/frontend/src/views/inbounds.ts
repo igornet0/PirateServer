@@ -3,9 +3,10 @@ import {
   fetchBootstrapHints,
   fetchProxySessionXrayConfig,
   fetchProxySessions,
+  patchProxySession,
   revokeProxySession,
 } from "../api/client.js";
-import type { ProxySessionRow } from "../api/types.js";
+import type { IngressReloadStatus, ProxyPolicyOut, ProxySessionRow } from "../api/types.js";
 import { ApiRequestError } from "../api/types.js";
 import { onLocaleChange, t } from "../i18n/index.js";
 import type { MessageKey } from "../i18n/translations.js";
@@ -20,6 +21,11 @@ interface SubscriptionCache {
   subscription_token?: string;
   subscription_url?: string;
   pirate_bootstrap_url?: string;
+  bootstrap_url?: string;
+  catalog_url?: string;
+  pirate_board_cmd?: string;
+  auth_vpn_bundle?: Record<string, unknown>;
+  auth_vpn_cmd?: string;
 }
 
 const subscriptionCache = new Map<string, SubscriptionCache>();
@@ -108,6 +114,51 @@ function getSubscription(sessionId: string): SubscriptionCache | undefined {
 /** Latest rows from last successful load (for menu actions). */
 const lastInboundsRows = new Map<string, ProxySessionRow>();
 
+function hoursToDurationSec(hours: number): number {
+  return Math.round(hours * 3600);
+}
+
+function formatActiveBudget(row: ProxySessionRow): string | null {
+  const policy = row.policy;
+  if (!policy?.limit_duration_by_active_time) {
+    return null;
+  }
+  const sec = policy.max_session_duration_sec;
+  if (sec <= 0) {
+    return null;
+  }
+  const budgetMs = sec * 1000;
+  const usedMs = Math.max(0, row.active_ms ?? 0);
+  const usedH = (usedMs / 3_600_000).toFixed(1);
+  const budgetH = (budgetMs / 3_600_000).toFixed(1);
+  const exhausted = usedMs >= budgetMs;
+  const online = row.proxy_tunnels_online ?? 0;
+  let suffix = exhausted ? ` (${t("inbounds.activeTimeExhausted")})` : "";
+  if (exhausted && online > 0) {
+    suffix += ` · ${t("inbounds.activeTimePersistedHint")}`;
+  }
+  return `${usedH}h / ${budgetH}h${suffix}`;
+}
+
+function buildPolicyForAddTime(row: ProxySessionRow, addHours: number): ProxyPolicyOut | null {
+  const policy = row.policy;
+  if (!policy?.limit_duration_by_active_time) {
+    return null;
+  }
+  const currentSec = policy.max_session_duration_sec;
+  if (!Number.isFinite(currentSec) || currentSec <= 0) {
+    return null;
+  }
+  if (!Number.isFinite(addHours) || addHours <= 0) {
+    return null;
+  }
+  return {
+    ...policy,
+    max_session_duration_sec: currentSec + hoursToDurationSec(addHours),
+    limit_duration_by_active_time: true,
+  };
+}
+
 function utf8ToBase64(s: string): string {
   return btoa(unescape(encodeURIComponent(s)));
 }
@@ -137,6 +188,18 @@ async function buildExportObject(row: ProxySessionRow): Promise<Record<string, u
   }
   if (sub?.pirate_bootstrap_url) {
     o.pirate_bootstrap_url = sub.pirate_bootstrap_url;
+  }
+  if (sub?.bootstrap_url) {
+    o.bootstrap_url = sub.bootstrap_url;
+  }
+  if (sub?.catalog_url) {
+    o.catalog_url = sub.catalog_url;
+  }
+  if (sub?.auth_vpn_bundle) {
+    o.auth_vpn_bundle = sub.auth_vpn_bundle;
+  }
+  if (sub?.auth_vpn_cmd) {
+    o.auth_vpn_cmd = sub.auth_vpn_cmd;
   }
   return o;
 }
@@ -269,8 +332,16 @@ async function handleInboundsMenuAction(
         await copyTextToClipboard(sub.subscription_url);
         return;
       }
+      if (sub?.bootstrap_url) {
+        await copyTextToClipboard(sub.bootstrap_url);
+        return;
+      }
       if (sub?.pirate_bootstrap_url) {
         await copyTextToClipboard(sub.pirate_bootstrap_url);
+        return;
+      }
+      if (sub?.catalog_url) {
+        await copyTextToClipboard(sub.catalog_url);
         return;
       }
       await copyTextToClipboard(await buildExportDataUrl(row));
@@ -281,6 +352,10 @@ async function handleInboundsMenuAction(
   }
   if (action === "revoke") {
     await revokeSession(row.session_id);
+    return;
+  }
+  if (action === "add-time") {
+    await addTimeSession(row);
   }
 }
 
@@ -425,7 +500,7 @@ function resolveMaxSessionDurationSec(): MaxDurResult {
   return numOrNeg1((document.getElementById("inbounds-max-dur") as HTMLInputElement).value);
 }
 
-type ConnectionPreset = "simple" | "complex" | "extrem";
+type ConnectionPreset = "simple" | "complex" | "extrem" | "stealth-rf";
 
 function markConnectionPresetButtons(active: ConnectionPreset | null): void {
   document.querySelectorAll<HTMLButtonElement>(".inbounds-connection-preset").forEach((b) => {
@@ -443,6 +518,34 @@ function clientSettingsSnippet(preset: ConnectionPreset): string {
         boards: {
           YOUR_BOARD: {
             session_token: "<SESSION_TOKEN>",
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }
+  if (preset === "stealth-rf") {
+    return JSON.stringify(
+      {
+        _comment:
+          "Stealth RF split-tunnel: use bootstrap_url from create response with `pirate board --url … --session-token …`",
+        global: {
+          fail_closed: false,
+          traffic_rule_source: "bundles",
+          default_rules: {
+            block_json: "@anti-adw",
+            pass_json: "@ru-full",
+            our_json: "@ru-block-domain",
+          },
+        },
+        boards: {
+          YOUR_BOARD: {
+            session_token: "<SESSION_TOKEN>",
+            stealth_mode: true,
+            transport_mode: "auto",
+            grpc_keep_alive_interval_secs: 30,
+            catalog_rotate: true,
           },
         },
       },
@@ -536,6 +639,11 @@ function applyConnectionPreset(preset: ConnectionPreset): void {
     }
     setVal("inbounds-max-dur", "604800");
     setVal("inbounds-traffic-total", String(5 * 1024 * 1024 * 1024));
+  } else if (preset === "stealth-rf") {
+    if (mode) {
+      mode.value = "0";
+    }
+    setVal("inbounds-max-dur", "-1");
   } else if (preset === "complex") {
     if (mode) {
       mode.value = "4";
@@ -557,7 +665,12 @@ function bindInboundsPresets(dialog: HTMLDialogElement): void {
     const el = ev.target as HTMLElement;
     const presetBtn = el.closest("button.inbounds-connection-preset") as HTMLButtonElement | null;
     const presetId = presetBtn?.dataset.preset;
-    if (presetId === "simple" || presetId === "complex" || presetId === "extrem") {
+    if (
+      presetId === "simple" ||
+      presetId === "complex" ||
+      presetId === "extrem" ||
+      presetId === "stealth-rf"
+    ) {
       applyConnectionPreset(presetId);
       return;
     }
@@ -697,6 +810,32 @@ function clearDialogError(): void {
   document.getElementById("inbounds-dialog-error")?.setAttribute("hidden", "");
 }
 
+function ingressReloadMessages(status: IngressReloadStatus | null | undefined): {
+  warn: string | null;
+  info: string | null;
+} {
+  if (!status) {
+    return { warn: null, info: null };
+  }
+  if (status.ok) {
+    if (status.ports?.length) {
+      return {
+        warn: null,
+        info: t("inbounds.ingressReloadOk", { ports: status.ports.join(", ") }),
+      };
+    }
+    return { warn: null, info: null };
+  }
+  if (status.skipped) {
+    return { warn: null, info: null };
+  }
+  const message = status.message?.trim() || t("inbounds.ingressReloadFailedGeneric");
+  return {
+    warn: t("inbounds.ingressReloadFailed", { message }),
+    info: null,
+  };
+}
+
 function showDialogError(msg: string): void {
   const el = document.getElementById("inbounds-dialog-error");
   if (el) {
@@ -767,6 +906,24 @@ function resetInboundsForm(): void {
   clearDialogError();
 }
 
+async function updateBootstrapEnvWarning(): Promise<void> {
+  const warn = document.getElementById("inbounds-bootstrap-warn");
+  if (!warn) {
+    return;
+  }
+  try {
+    const h = await fetchBootstrapHints();
+    if (!h.bootstrap_public_host?.trim()) {
+      warn.textContent = t("inbounds.noBootstrapHost");
+      warn.removeAttribute("hidden");
+    } else {
+      warn.setAttribute("hidden", "");
+    }
+  } catch {
+    warn.setAttribute("hidden", "");
+  }
+}
+
 export async function loadInbounds(): Promise<void> {
   const tbody = document.getElementById("inbounds-tbody");
   const err = document.getElementById("inbounds-error");
@@ -774,7 +931,8 @@ export async function loadInbounds(): Promise<void> {
     return;
   }
   err?.setAttribute("hidden", "");
-  tbody.innerHTML = `<tr><td colspan="8">${escapeHtml(t("inbounds.loading"))}</td></tr>`;
+  void updateBootstrapEnvWarning();
+  tbody.innerHTML = `<tr><td colspan="9">${escapeHtml(t("inbounds.loading"))}</td></tr>`;
   try {
     const page = await fetchProxySessions({ limit: 100 });
     lastInboundsRows.clear();
@@ -786,7 +944,7 @@ export async function loadInbounds(): Promise<void> {
       tbody.appendChild(renderRow(row));
     }
     if (page.items.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="8" class="muted">—</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="muted">—</td></tr>`;
     }
   } catch (e) {
     if (err) {
@@ -800,15 +958,19 @@ export async function loadInbounds(): Promise<void> {
 function renderRow(row: ProxySessionRow): HTMLTableRowElement {
   const tr = document.createElement("tr");
   const traffic = `${row.bytes_in} / ${row.bytes_out}`;
+  const active = formatActiveBudget(row) ?? "—";
   const revoked = row.revoked ? "yes" : "no";
   const sid = escapeHtml(row.session_id);
   const dis = row.revoked ? "disabled" : "";
+  const showAddTime =
+    !row.revoked && row.policy?.limit_duration_by_active_time && row.policy.max_session_duration_sec > 0;
   tr.innerHTML = `
     <td>${escapeHtml(row.board_label)}</td>
     <td>${escapeHtml(protocolLabel(row.wire_mode))}</td>
     <td>${escapeHtml(ingressShort(row))}</td>
     <td>${escapeHtml(formatClientsTotalOnline(row))}</td>
     <td>${escapeHtml(formatExpires(row.expires_at_unix_ms))}</td>
+    <td>${escapeHtml(active)}</td>
     <td>${escapeHtml(traffic)}</td>
     <td>${escapeHtml(revoked)}</td>
     <td class="inbounds-menu-cell">
@@ -832,6 +994,15 @@ function renderRow(row: ProxySessionRow): HTMLTableRowElement {
               ${escapeHtml(t("inbounds.menuCopyUrl"))}
             </button>
           </li>
+          ${
+            showAddTime
+              ? `<li>
+            <button type="button" class="inbounds-menu-item ghost" role="menuitem" data-action="add-time" data-session="${sid}">
+              ${escapeHtml(t("inbounds.menuAddTime"))}
+            </button>
+          </li>`
+              : ""
+          }
           <li>
             <button type="button" class="inbounds-menu-item ghost danger" role="menuitem" data-action="revoke" data-session="${sid}" ${dis}>
               ${escapeHtml(t("inbounds.menuRevoke"))}
@@ -850,7 +1021,12 @@ async function revokeSession(sessionId: string): Promise<void> {
   }
   const err = document.getElementById("inbounds-error");
   try {
-    await revokeProxySession(sessionId);
+    const r = await revokeProxySession(sessionId);
+    const reloadMsg = ingressReloadMessages(r.ingress_reload);
+    if (reloadMsg.warn && err) {
+      err.textContent = reloadMsg.warn;
+      err.removeAttribute("hidden");
+    }
     proxySessionTokenCache.delete(sessionId);
     try {
       const raw = localStorage.getItem(PROXY_SESSION_TOKEN_LS);
@@ -862,6 +1038,36 @@ async function revokeSession(sessionId: string): Promise<void> {
     } catch {
       /* ignore */
     }
+    await loadInbounds();
+  } catch (e) {
+    if (err) {
+      err.textContent = e instanceof ApiRequestError ? e.message : String(e);
+      err.removeAttribute("hidden");
+    }
+  }
+}
+
+async function addTimeSession(row: ProxySessionRow): Promise<void> {
+  const raw = window.prompt(t("inbounds.addTimePrompt"), "4");
+  if (raw === null) {
+    return;
+  }
+  const hours = Number(raw.trim());
+  if (!Number.isFinite(hours) || hours <= 0) {
+    showDialogError(t("inbounds.addTimeInvalidHours"));
+    return;
+  }
+  const policy = buildPolicyForAddTime(row, hours);
+  if (!policy) {
+    showDialogError(t("inbounds.addTimeInvalid"));
+    return;
+  }
+  const err = document.getElementById("inbounds-error");
+  try {
+    await patchProxySession(row.session_id, {
+      policy: { ...policy } as Record<string, unknown>,
+    });
+    err?.setAttribute("hidden", "");
     await loadInbounds();
   } catch (e) {
     if (err) {
@@ -1006,28 +1212,64 @@ async function submitCreate(): Promise<void> {
     document.getElementById("inbounds-recipient") as HTMLInputElement
   ).value.trim();
   try {
-    const r = await createProxySession({
+    const createBody: Parameters<typeof createProxySession>[0] = {
       board_label: label,
       policy,
-      wire_mode: mode,
-      wire_config: wireConfig,
       recipient_client_pubkey_b64: recipient || undefined,
       ingress,
-    });
+    };
+    if (mode !== 0) {
+      createBody.wire_mode = mode;
+      createBody.wire_config = wireConfig;
+    }
+    const r = await createProxySession(createBody);
+    const reloadMsg = ingressReloadMessages(r.ingress_reload);
+    if (reloadMsg.warn) {
+      showDialogError(reloadMsg.warn);
+    }
     persistSessionToken(r.session_id, r.session_token);
     if (
       r.subscription_token != null ||
       r.subscription_url != null ||
-      r.pirate_bootstrap_url != null
+      r.pirate_bootstrap_url != null ||
+      r.bootstrap_url != null ||
+      r.catalog_url != null ||
+      r.auth_vpn_bundle != null
     ) {
       persistSubscription(r.session_id, {
         subscription_token: r.subscription_token ?? undefined,
         subscription_url: r.subscription_url ?? undefined,
         pirate_bootstrap_url: r.pirate_bootstrap_url ?? undefined,
+        bootstrap_url: r.bootstrap_url ?? undefined,
+        catalog_url: r.catalog_url ?? undefined,
+        pirate_board_cmd: r.pirate_board_cmd ?? undefined,
+        auth_vpn_bundle: r.auth_vpn_bundle ?? undefined,
+        auth_vpn_cmd: r.auth_vpn_cmd ?? undefined,
       });
     }
     if (out) {
-      out.textContent = `${t("inbounds.createdToken")}\n\n${JSON.stringify(
+      const cmd =
+        r.pirate_board_cmd?.replace("<from_admin>", r.session_token) ??
+        (r.bootstrap_url
+          ? `pirate-vpn board --settings ~/pirate-vpn.conf --url ${r.bootstrap_url}`
+          : null);
+      const bundle = r.auth_vpn_bundle ?? null;
+      const bundleHasAuth =
+        bundle != null &&
+        typeof bundle === "object" &&
+        "auth" in (bundle as Record<string, unknown>);
+      const hints = [
+        t("inbounds.createdToken"),
+        reloadMsg.info,
+        reloadMsg.warn,
+        t("inbounds.authVpnBundleHint"),
+        bundle == null && r.bootstrap_url == null ? t("inbounds.noBootstrapHost") : null,
+        !bundleHasAuth ? t("inbounds.authVpnBundleNoAuth") : null,
+        r.auth_vpn_cmd ? `pirate-vpn auth: ${r.auth_vpn_cmd}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      out.textContent = `${hints}\n\n${JSON.stringify(
         {
           session_id: r.session_id,
           session_token: r.session_token,
@@ -1035,6 +1277,12 @@ async function submitCreate(): Promise<void> {
           subscription_token: r.subscription_token ?? null,
           subscription_url: r.subscription_url ?? null,
           pirate_bootstrap_url: r.pirate_bootstrap_url ?? null,
+          bootstrap_url: r.bootstrap_url ?? null,
+          catalog_url: r.catalog_url ?? null,
+          public_id: r.public_id ?? null,
+          pirate_board_cmd: cmd,
+          auth_vpn_bundle: bundle,
+          auth_vpn_cmd: r.auth_vpn_cmd ?? null,
         },
         null,
         2,
@@ -1043,7 +1291,12 @@ async function submitCreate(): Promise<void> {
     }
     await loadInbounds();
   } catch (e) {
-    showDialogError(e instanceof ApiRequestError ? e.message : String(e));
+    const msg = e instanceof ApiRequestError ? e.message : String(e);
+    showDialogError(msg);
+    if (out) {
+      out.textContent = msg;
+      out.removeAttribute("hidden");
+    }
   }
 }
 

@@ -8,6 +8,7 @@ mod error;
 mod host_databases_api;
 mod host_databases_v2_api;
 mod storage_api;
+mod vpn_client_releases_api;
 mod proxy_sessions_api;
 mod proxy_tunnel_redis;
 mod host_terminal;
@@ -103,6 +104,12 @@ pub(crate) struct ApiState {
     subscription_tls_sni: Option<String>,
     /// Same as deploy-server `DEPLOY_GRPC_PUBLIC_URL` — public gRPC URL for clients (bootstrap JSON, hints).
     pub(crate) grpc_public_url: Option<String>,
+    /// Public HTTP(S) base for control-api / desktop JWT. Env: `DEPLOY_CONTROL_API_PUBLIC_URL`.
+    pub(crate) control_api_public_url: Option<String>,
+    /// Short bootstrap links (`https://bootstrap-host/{public_id}`). Env: `DEPLOY_BOOTSTRAP_PUBLIC_HOST`.
+    pub(crate) bootstrap_public_host: Option<String>,
+    /// Stealth traffic / catalog host (`https://shop.ex.ru`). Env: `DEPLOY_TRAFFIC_PUBLIC_HOST`.
+    pub(crate) traffic_public_host: Option<String>,
     /// Path to host env file (`EnvironmentFile` for systemd units), default `/etc/pirate-deploy.env`.
     pub(crate) host_deploy_env_path: PathBuf,
     /// Helper run via `sudo -n` to write host env and schedule restarts (`install.sh` deploys it).
@@ -143,6 +150,11 @@ pub(crate) struct ApiState {
     storage_upload_session_ttl_secs: u64,
     storage_upload_sessions: Arc<
         AsyncMutex<HashMap<String, storage_api::StorageUploadSessionState>>,
+    >,
+    vpn_client_upload_session_chunk_bytes: usize,
+    vpn_client_upload_session_ttl_secs: u64,
+    vpn_client_upload_sessions: Arc<
+        AsyncMutex<HashMap<String, vpn_client_releases_api::VpnClientUploadSessionState>>,
     >,
     /// `pirate-storage-bind.sh` (sudo NOPASSWD); bind-mount sources into `PIRATE_STORAGE_ROOT/volumes/`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1132,6 +1144,9 @@ async fn api_project_telemetry_clear(
 #[derive(serde::Serialize)]
 struct BootstrapHintsOut {
     grpc_public_url: Option<String>,
+    control_api_public_url: Option<String>,
+    bootstrap_public_host: Option<String>,
+    traffic_public_host: Option<String>,
 }
 
 /// Authenticated: exposes `DEPLOY_GRPC_PUBLIC_URL` for UI exports (e.g. Inbounds Copy JSON).
@@ -1142,6 +1157,9 @@ async fn api_bootstrap_hints(
     check_api_bearer(&s, &headers)?;
     Ok(Json(BootstrapHintsOut {
         grpc_public_url: s.grpc_public_url.clone(),
+        control_api_public_url: s.control_api_public_url.clone(),
+        bootstrap_public_host: s.bootstrap_public_host.clone(),
+        traffic_public_host: s.traffic_public_host.clone(),
     }))
 }
 
@@ -2729,6 +2747,7 @@ async fn run_serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         grpc_signing_key,
         host_deploy_env_path.clone(),
         pg_explorer_target,
+        args.host_service_dispatch_script.clone(),
     ));
 
     if db.is_some() {
@@ -2788,6 +2807,25 @@ async fn run_serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty());
 
     let grpc_public_url = std::env::var("DEPLOY_GRPC_PUBLIC_URL")
+        .or_else(|_| std::env::var("CONTROL_API_GRPC_PUBLIC_URL"))
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let control_api_public_url = std::env::var("DEPLOY_CONTROL_API_PUBLIC_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let bootstrap_public_host = std::env::var("DEPLOY_BOOTSTRAP_PUBLIC_HOST")
+        .or_else(|_| std::env::var("CONTROL_API_BOOTSTRAP_PUBLIC_HOST"))
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let traffic_public_host = std::env::var("DEPLOY_TRAFFIC_PUBLIC_HOST")
+        .or_else(|_| std::env::var("CONTROL_API_TRAFFIC_PUBLIC_HOST"))
+        .or_else(|_| std::env::var("DEPLOY_GRPC_PUBLIC_URL"))
         .or_else(|_| std::env::var("CONTROL_API_GRPC_PUBLIC_URL"))
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -2886,6 +2924,9 @@ async fn run_serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         subscription_server_hostname,
         subscription_tls_sni,
         grpc_public_url,
+        control_api_public_url,
+        bootstrap_public_host,
+        traffic_public_host,
         host_deploy_env_path,
         host_deploy_env_write_script,
         control_api_port: args.listen_port,
@@ -2913,6 +2954,9 @@ async fn run_serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         storage_upload_session_chunk_bytes: args.storage_upload_session_chunk_bytes,
         storage_upload_session_ttl_secs: args.storage_upload_session_ttl_secs,
         storage_upload_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+        vpn_client_upload_session_chunk_bytes: args.storage_upload_session_chunk_bytes,
+        vpn_client_upload_session_ttl_secs: args.storage_upload_session_ttl_secs,
+        vpn_client_upload_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
         storage_bind_script: args.storage_bind_script.clone(),
         storage_bind_state_path: args.storage_bind_state_path.clone(),
         storage_bind_source_prefixes: args.pirate_storage_bind_source_prefixes.clone(),
@@ -3023,12 +3067,72 @@ async fn run_serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             get(proxy_sessions_api::api_proxy_session_xray_config),
         )
         .route(
+            "/api/v1/proxy-sessions/:id/ingress-export",
+            get(proxy_sessions_api::api_proxy_session_ingress_export),
+        )
+        .route(
             "/api/v1/public/proxy-subscription/:token",
             get(proxy_sessions_api::api_public_proxy_subscription),
         )
         .route(
             "/api/v1/public/pirate-bootstrap/:token",
             get(proxy_sessions_api::api_public_pirate_bootstrap),
+        )
+        .route(
+            "/api/v1/public/bootstrap/:public_id",
+            get(proxy_sessions_api::api_public_bootstrap_by_id),
+        )
+        .route(
+            "/api/v1/public/catalog/:catalog_name/:item_id",
+            get(proxy_sessions_api::api_public_catalog_bootstrap),
+        )
+        .route(
+            "/api/v1/public/proxy-sessions/claim",
+            post(proxy_sessions_api::api_public_proxy_sessions_claim),
+        )
+        .route(
+            "/api/v1/public/vpn-client/update",
+            get(vpn_client_releases_api::api_public_vpn_client_update),
+        )
+        .route(
+            "/api/v1/public/vpn-client/download/:id",
+            get(vpn_client_releases_api::api_public_vpn_client_download),
+        )
+        .route(
+            "/api/v1/vpn-client/releases",
+            get(vpn_client_releases_api::api_vpn_client_releases_list),
+        )
+        .route(
+            "/api/v1/vpn-client/releases/upload-sessions",
+            post(vpn_client_releases_api::api_vpn_client_upload_session_create),
+        )
+        .route(
+            "/api/v1/vpn-client/releases/upload-sessions/:upload_id/chunk",
+            put(vpn_client_releases_api::api_vpn_client_upload_session_chunk),
+        )
+        .route(
+            "/api/v1/vpn-client/releases/upload-sessions/:upload_id/complete",
+            post(vpn_client_releases_api::api_vpn_client_upload_session_complete),
+        )
+        .route(
+            "/api/v1/vpn-client/releases/upload-sessions/:upload_id",
+            delete(vpn_client_releases_api::api_vpn_client_upload_session_delete),
+        )
+        .route(
+            "/api/v1/vpn-client/releases/:id/publish",
+            post(vpn_client_releases_api::api_vpn_client_release_publish),
+        )
+        .route(
+            "/api/v1/vpn-client/releases/:id/unpublish",
+            post(vpn_client_releases_api::api_vpn_client_release_unpublish),
+        )
+        .route(
+            "/api/v1/vpn-client/releases/:id",
+            delete(vpn_client_releases_api::api_vpn_client_release_delete),
+        )
+        .route(
+            "/api/v1/vpn-client/release-policy",
+            patch(vpn_client_releases_api::api_vpn_client_release_policy_patch),
         )
         .route("/api/v1/bootstrap-hints", get(api_bootstrap_hints))
         .route("/api/v1/database-info", get(api_database_info))

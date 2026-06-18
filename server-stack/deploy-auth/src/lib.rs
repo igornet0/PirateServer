@@ -35,6 +35,8 @@ pub const META_VERSION: &str = "x-deploy-version";
 pub const META_STACK_APPLY_SHA256: &str = "x-deploy-stack-apply-sha256";
 /// Optional; when set, must match first chunk `project_id` (omit for `default`).
 pub const META_PROJECT: &str = "x-deploy-project";
+/// Optional; PirateVPN UI semver sent by VPN clients for mandatory OTA enforcement.
+pub const META_VPN_VERSION: &str = "x-pirate-vpn-version";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -210,8 +212,8 @@ fn host_is_loopback_for_signing(host: &str) -> bool {
 /// `true` when two deploy gRPC base URLs denote the same signing target for the client.
 ///
 /// Exact match (after [`normalize_endpoint_url`]) returns `true`. Otherwise parses `http`/`https`
-/// authority; same scheme and port are required, and hosts must match or both be loopback
-/// (`127.0.0.1`, `localhost`, `[::1]` / `::1`, etc.).
+/// authority; same port is required (`http` and `https` may differ), and hosts must match or both
+/// be loopback (`127.0.0.1`, `localhost`, `[::1]` / `::1`, etc.).
 pub fn endpoints_equivalent_for_signing(a: &str, b: &str) -> bool {
     let a = normalize_endpoint_url(a);
     let b = normalize_endpoint_url(b);
@@ -224,7 +226,7 @@ pub fn endpoints_equivalent_for_signing(a: &str, b: &str) -> bool {
     let Some(pb) = parse_http_endpoint(&b) else {
         return false;
     };
-    if pa.scheme != pb.scheme || pa.port != pb.port {
+    if pa.port != pb.port {
         return false;
     }
     if pa.host == pb.host {
@@ -370,14 +372,44 @@ pub fn attach_auth_metadata<T>(
     insert_ascii(m, META_TS, &ts_ms.to_string())?;
     insert_ascii(m, META_NONCE, &nonce)?;
     insert_ascii(m, META_SIG, &sig_b64)?;
+    let p = normalize_project_for_signing(project_id);
+    if p != "default" {
+        insert_ascii(m, META_PROJECT, &p)?;
+    }
     if (method == "Upload" || method == "UploadServerStack") && !secondary.is_empty() {
         insert_ascii(m, META_VERSION, secondary)?;
-        let p = normalize_project_for_signing(project_id);
-        if p != "default" && method == "Upload" {
-            insert_ascii(m, META_PROJECT, &p)?;
-        }
     }
     Ok(())
+}
+
+/// Attach PirateVPN client semver (optional; used for mandatory OTA on ProxyTunnel).
+pub fn insert_vpn_client_version_metadata<T>(
+    request: &mut tonic::Request<T>,
+    version: &str,
+) -> Result<(), AuthError> {
+    let v = version.trim();
+    if v.is_empty() {
+        return Ok(());
+    }
+    insert_ascii(request.metadata_mut(), META_VPN_VERSION, v)
+}
+
+/// Read PirateVPN client version from gRPC metadata (if sent).
+pub fn vpn_client_version_from_metadata(meta: &MetadataMap) -> Option<String> {
+    meta.get(META_VPN_VERSION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Project id for server-side RPC verification when the protobuf body has no `project_id` (e.g. ProxyTunnel stream).
+pub fn project_id_from_metadata(meta: &MetadataMap) -> String {
+    meta.get(META_PROJECT)
+        .and_then(|v| v.to_str().ok())
+        .map(normalize_project_for_signing)
+        .filter(|p| p != "default")
+        .unwrap_or_else(|| "default".to_string())
 }
 
 fn insert_ascii(map: &mut MetadataMap, key: &str, val: &str) -> Result<(), AuthError> {
@@ -690,6 +722,21 @@ mod tests {
     }
 
     #[test]
+    fn verify_rpc_metadata_proxy_tunnel_non_default_project() {
+        let sk = SigningKey::generate(&mut OsRng);
+        let mut peers = HashSet::new();
+        peers.insert(*sk.verifying_key().as_bytes());
+        let mut req = tonic::Request::new(());
+        attach_auth_metadata(&mut req, &sk, "ProxyTunnel", "myproj", "").unwrap();
+        let meta = req.metadata();
+        let project_id = project_id_from_metadata(meta);
+        let payload = signing_payload("ProxyTunnel", &project_id, "");
+        let tracker = NonceTracker::default();
+        let cfg = AuthConfig::default();
+        verify_rpc_metadata(meta, &peers, "ProxyTunnel", &payload, &cfg, &tracker).unwrap();
+    }
+
+    #[test]
     fn verify_rpc_metadata_connection_probe_non_default_project() {
         let sk = SigningKey::generate(&mut OsRng);
         let mut peers = HashSet::new();
@@ -720,9 +767,21 @@ mod tests {
             "http://127.0.0.1:50051",
             "http://127.0.0.1:50052"
         ));
-        assert!(!endpoints_equivalent_for_signing(
+        assert!(endpoints_equivalent_for_signing(
             "http://127.0.0.1:50051",
             "https://127.0.0.1:50051"
+        ));
+    }
+
+    #[test]
+    fn endpoints_equivalent_http_https_same_host_port() {
+        assert!(endpoints_equivalent_for_signing(
+            "http://shop.example.com:50051",
+            "https://shop.example.com:50051"
+        ));
+        assert!(!endpoints_equivalent_for_signing(
+            "http://shop.example.com:50051",
+            "https://shop.example.com:443"
         ));
     }
 }

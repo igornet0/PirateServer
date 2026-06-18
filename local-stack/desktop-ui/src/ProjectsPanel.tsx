@@ -32,6 +32,8 @@ import type { ToolchainReport } from "./toolchain-types";
 import { LocalToolchainPanel } from "./LocalToolchainPanel";
 import { useIntervalWhenVisible } from "./hooks/useIntervalWhenVisible";
 import { useI18n } from "./i18n";
+import { OperationProgressBlock } from "./components/OperationProgress";
+import { PIPELINE_PHASE_ORDER } from "./progress/types";
 
 const btnBase =
   "inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#050204] disabled:pointer-events-none disabled:opacity-50";
@@ -108,15 +110,6 @@ function formatServerNginxFetchErr(raw: string, language: string): string {
     }
   }
   return raw;
-}
-
-function ProgressBarMini({ ratio }: { ratio: number }) {
-  const w = Math.min(100, Math.max(0, ratio * 100));
-  return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/40">
-      <div className="h-full rounded-full bg-gradient-to-r from-red-700 to-orange-600" style={{ width: `${w}%` }} />
-    </div>
-  );
 }
 
 function StepDot({
@@ -260,6 +253,9 @@ export function ProjectsPanel({
   deployMsg,
   deployCancelRequested,
   paasBusy,
+  paasProgress,
+  paasPhaseKey,
+  paasPhaseDetail,
   paasMsg,
   endpoint,
   onSetDeployVersion,
@@ -288,6 +284,9 @@ export function ProjectsPanel({
   deployMsg: string | null;
   deployCancelRequested: boolean;
   paasBusy: boolean;
+  paasProgress: number;
+  paasPhaseKey: string | null;
+  paasPhaseDetail: string | null;
   paasMsg: string | null;
   endpoint: string | null;
   onSetDeployVersion: (v: string) => void;
@@ -1081,49 +1080,83 @@ export function ProjectsPanel({
     ? DEPLOY_PHASE_ORDER.indexOf(deployPhaseKey as (typeof DEPLOY_PHASE_ORDER)[number])
     : -1;
 
+  const paasPhaseLabel = (key: string) => {
+    switch (key) {
+      case "init":
+        return tr("Инициализация", "Init");
+      case "scan":
+        return tr("Сканирование", "Scan");
+      case "build":
+        return tr("Сборка", "Build");
+      case "test":
+        return tr("Тесты", "Test");
+      case "test_local":
+        return tr("Docker-тест", "Local test");
+      case "deploy":
+        return tr("Деплой", "Deploy");
+      case "prepare":
+        return tr("Подготовка", "Prepare");
+      case "running":
+        return tr("Выполнение", "Running");
+      case "done":
+        return tr("Готово", "Done");
+      default:
+        return key;
+    }
+  };
+
+  const paasChipPhaseKey =
+    paasPhaseKey === "running" && paasPhaseDetail === "test"
+      ? "test"
+      : paasPhaseKey === "running"
+        ? "build"
+        : paasPhaseKey;
+
+  const paasPhaseIndex =
+    paasChipPhaseKey &&
+    (PIPELINE_PHASE_ORDER as readonly string[]).includes(paasChipPhaseKey)
+      ? PIPELINE_PHASE_ORDER.indexOf(paasChipPhaseKey as (typeof PIPELINE_PHASE_ORDER)[number])
+      : -1;
+
+  const paasShowPipelineChips =
+    paasPhaseKey != null &&
+    (PIPELINE_PHASE_ORDER as readonly string[]).includes(paasChipPhaseKey ?? "");
+
   const contextDeploy = (
     <div className="border-b border-border-subtle px-3 py-3">
       <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">{t("auto.ProjectsPanel_tsx.27")}</p>
       {deploying ? (
-        <div className="mt-2 space-y-2">
-          <div className="mb-1 flex justify-between text-[11px] text-slate-500">
-            <span className="text-slate-300">
-              {deployPhaseKey ? deployPhaseLabel(deployPhaseKey) : t("auto.ProjectsPanel_tsx.28")}
-            </span>
-            <span>{Math.round(deployProgress)}%</span>
-          </div>
-          {deployPhaseDetail ? (
-            <p className="text-[10px] leading-snug text-slate-500" title={deployPhaseDetail}>
-              {deployPhaseDetail}
-            </p>
-          ) : null}
-          <ProgressBarMini ratio={deployProgress / 100} />
-          <ol className="flex flex-wrap gap-1.5" aria-label={tr("Этапы деплоя", "Deploy stages")}>
-            {DEPLOY_PHASE_ORDER.map((k, i) => {
-              const done = deployPhaseIndex > i;
-              const current = deployPhaseIndex === i;
-              return (
-                <li
-                  key={k}
-                  className={`rounded-md border px-2 py-0.5 text-[10px] font-medium ${
-                    current
-                      ? "border-red-600/55 bg-red-950/40 text-red-100"
-                      : done
-                        ? "border-emerald-800/40 bg-emerald-950/25 text-emerald-200/90"
-                        : "border-border-subtle bg-black/20 text-slate-500"
-                  }`}
-                >
-                  {done && !current ? "✓ " : null}
-                  {deployPhaseLabel(k)}
-                </li>
-              );
-            })}
-          </ol>
+        <div className="mt-2">
+          <OperationProgressBlock
+            title={deployPhaseKey ? deployPhaseLabel(deployPhaseKey) : t("auto.ProjectsPanel_tsx.28")}
+            percent={deployProgress}
+            detail={deployPhaseDetail}
+            phases={DEPLOY_PHASE_ORDER}
+            phaseKey={deployPhaseKey}
+            phaseLabel={deployPhaseLabel}
+          />
         </div>
       ) : null}
       {deployMsg ? <p className="mt-2 font-mono text-[11px] text-slate-400">{deployMsg}</p> : null}
       {deployCancelRequested ? (
         <p className="mt-1 text-[10px] text-orange-200/85">{t("auto.ProjectsPanel_tsx.29")}</p>
+      ) : null}
+      {paasBusy ? (
+        <div className="mt-2">
+          <OperationProgressBlock
+            title={
+              paasPhaseKey
+                ? paasPhaseLabel(paasPhaseKey) +
+                  (paasPhaseDetail && paasPhaseKey === "running" ? ` (${paasPhaseDetail})` : "")
+                : tr("Pipeline", "Pipeline")
+            }
+            percent={paasProgress}
+            detail={paasPhaseKey === "deploy" ? paasPhaseDetail : null}
+            phases={paasShowPipelineChips ? PIPELINE_PHASE_ORDER : undefined}
+            phaseKey={paasShowPipelineChips ? paasChipPhaseKey : undefined}
+            phaseLabel={paasPhaseLabel}
+          />
+        </div>
       ) : null}
       {paasMsg ? (
         <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-slate-500">
@@ -1140,6 +1173,15 @@ export function ProjectsPanel({
         {t("auto.ProjectsPanel_tsx.31")}
         <code className="text-slate-400">rollback</code>).
       </p>
+      {rollbackBusy ? (
+        <div className="mt-2">
+          <OperationProgressBlock
+            title={tr("Откат версии…", "Rolling back version…")}
+            percent={0}
+            indeterminate
+          />
+        </div>
+      ) : null}
       <div className="mt-2 flex gap-2">
         <input
           value={rollbackVersion}

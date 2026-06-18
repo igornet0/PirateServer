@@ -80,6 +80,7 @@ pub fn apply_manifest_fix(project_dir: &Path, fix_id: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deploy_core::pirate_project::is_static_nginx_edge;
     use std::fs;
 
     #[test]

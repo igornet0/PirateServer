@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+use crate::session_active::SessionActiveHandle;
+
 /// Optional periodic SQLite + Redis updates for a managed tunnel (RAW or wire bridge).
 #[derive(Clone)]
 pub struct ManagedTunnelCheckpoint {
@@ -19,6 +21,8 @@ pub struct ManagedTunnelCheckpoint {
     pub wire_mode: i32,
     pub priority: i32,
     pub stream_correlation_id: String,
+    /// Shared session-scoped active time (one clock per session, not per tunnel).
+    pub session_active: Option<Arc<SessionActiveHandle>>,
 }
 
 /// Per-tunnel counters since last successful DB flush (this gRPC stream only).
@@ -53,10 +57,23 @@ pub async fn flush_managed_session_deltas(
     bo: u64,
     active_ms: u64,
     counters: &mut TunnelFlushCounters,
+    session_active: Option<&SessionActiveHandle>,
     last_activity_at: DateTime<Utc>,
     set_first_open_if_null: Option<DateTime<Utc>>,
 ) -> Result<(), deploy_db::DbError> {
-    let (dbi, dbo, da) = counters.take_deltas(bi, bo, active_ms);
+    let dbi = bi.saturating_sub(counters.last_flushed_bi);
+    let dbo = bo.saturating_sub(counters.last_flushed_bo);
+    let da = if let Some(sa) = session_active {
+        sa.take_flush_delta()
+    } else {
+        let da = (active_ms as i128)
+            .saturating_sub(counters.last_flushed_active_ms as i128)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        counters.last_flushed_active_ms = active_ms;
+        da
+    };
+    counters.last_flushed_bi = bi;
+    counters.last_flushed_bo = bo;
     if dbi == 0 && dbo == 0 && da == 0 {
         return Ok(());
     }
@@ -89,6 +106,7 @@ pub async fn flush_managed_tunnel_end(
         bo,
         active_ms,
         &mut *c,
+        cp.session_active.as_deref(),
         now,
         Some(now),
     )
@@ -96,18 +114,14 @@ pub async fn flush_managed_tunnel_end(
 }
 
 /// Start background checkpoint task; call `tx.send(true)` then `jh.abort()` (or await stop) before final flush.
-pub fn spawn_managed_checkpoint<F>(
+pub fn spawn_managed_checkpoint(
     cp: ManagedTunnelCheckpoint,
     bytes_in: Arc<AtomicU64>,
     bytes_out: Arc<AtomicU64>,
-    read_active_ms: F,
 ) -> (
     tokio::task::JoinHandle<()>,
     tokio::sync::watch::Sender<bool>,
-)
-where
-    F: Fn() -> u64 + Send + 'static,
-{
+) {
     let (tx, rx) = tokio::sync::watch::channel(false);
     let jh = tokio::spawn(async move {
         run_checkpoint_loop(
@@ -118,7 +132,7 @@ where
             cp.counters,
             bytes_in,
             bytes_out,
-            read_active_ms,
+            cp.session_active,
             cp.redis,
             cp.tunnel_id,
             cp.wire_mode,
@@ -132,7 +146,7 @@ where
 }
 
 /// Managed session checkpoint: periodic delta flush + optional Redis mirror.
-pub async fn run_checkpoint_loop<F>(
+pub async fn run_checkpoint_loop(
     interval: Duration,
     db: Arc<deploy_db::DbStore>,
     session_id: String,
@@ -140,16 +154,14 @@ pub async fn run_checkpoint_loop<F>(
     counters: Arc<Mutex<TunnelFlushCounters>>,
     bytes_in: Arc<AtomicU64>,
     bytes_out: Arc<AtomicU64>,
-    mut read_active_ms: F,
+    session_active: Option<Arc<SessionActiveHandle>>,
     redis: Option<(Arc<crate::tunnel_registry::TunnelRedis>, uuid::Uuid)>,
     tunnel_id: uuid::Uuid,
     wire_mode: i32,
     priority: i32,
     stream_correlation_id: String,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-) where
-    F: FnMut() -> u64 + Send + 'static,
-{
+) {
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
@@ -168,7 +180,10 @@ pub async fn run_checkpoint_loop<F>(
             _ = tick.tick() => {
                 let bi = bytes_in.load(Ordering::Relaxed);
                 let bo = bytes_out.load(Ordering::Relaxed);
-                let am = read_active_ms();
+                let am = session_active
+                    .as_ref()
+                    .map(|sa| sa.total_ms())
+                    .unwrap_or(0);
                 let now = Utc::now();
                 let last_cp = {
                     let mut c = counters.lock().await;
@@ -180,6 +195,7 @@ pub async fn run_checkpoint_loop<F>(
                         bo,
                         am,
                         &mut *c,
+                        session_active.as_deref(),
                         now,
                         Some(now),
                     )
@@ -187,7 +203,10 @@ pub async fn run_checkpoint_loop<F>(
                     {
                         tracing::error!(%e, "grpc proxy session checkpoint");
                     }
-                    c.last_flushed_active_ms
+                    session_active
+                        .as_ref()
+                        .map(|sa| sa.total_ms())
+                        .unwrap_or(c.last_flushed_active_ms)
                 };
                 if let Some((ref r, _)) = redis {
                     let fields = crate::tunnel_registry::redis_fields_snapshot(

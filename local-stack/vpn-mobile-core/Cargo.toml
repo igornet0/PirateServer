@@ -1,0 +1,25 @@
+[package]
+name = "vpn-mobile-core"
+version = "0.2.0"
+edition = "2021"
+description = "PirateVPN mobile tunnel core (FFI for iOS NE / Android VpnService)"
+
+[lib]
+name = "vpn_mobile_core"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["mobile-tunnel"]
+mobile-tunnel = ["vpn-client/mobile-tunnel"]
+
+[dependencies]
+vpn-client = { path = "../vpn-client", default-features = false, features = ["mobile-tunnel"] }
+deploy-auth = { path = "../../server-stack/deploy-auth" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+ed25519-dalek = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

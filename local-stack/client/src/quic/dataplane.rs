@@ -56,11 +56,81 @@ impl ServerCertVerifier for SkipServerCerts {
     }
 }
 
-fn quic_client_config(insecure: bool) -> Result<quinn::ClientConfig, Box<dyn std::error::Error>> {
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    pin_sha256: String,
+    #[allow(dead_code)]
+    roots: rustls::RootCertStore,
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(end_entity.as_ref()));
+        if hash.eq_ignore_ascii_case(&self.pin_sha256) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![
+            rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            rustls::SignatureScheme::RSA_PKCS1_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::ED25519,
+        ]
+    }
+}
+
+fn quic_client_config(
+    insecure: bool,
+    cert_pin_sha256: Option<&str>,
+) -> Result<quinn::ClientConfig, Box<dyn std::error::Error>> {
     let tls = if insecure {
         rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipServerCerts))
+            .with_no_client_auth()
+    } else if let Some(pin) = cert_pin_sha256.filter(|s| !s.trim().is_empty()) {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier {
+                pin_sha256: pin.trim().to_string(),
+                roots,
+            }))
             .with_no_client_auth()
     } else {
         let mut roots = rustls::RootCertStore::empty();
@@ -107,13 +177,25 @@ pub async fn relay_quic_data_plane(
     target_host: &str,
     target_port: u16,
     insecure_tls: bool,
+    cert_pin_sha256: Option<&str>,
     tail: Vec<u8>,
     mut local: tokio::net::TcpStream,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let addr: SocketAddr = format!("{quic_host}:{quic_port}")
-        .parse()
-        .map_err(|e| format!("bad QUIC address: {e}"))?;
-    let cfg = quic_client_config(insecure_tls)?;
+    let host = quic_host.trim();
+    if host.is_empty() {
+        return Err("bad QUIC address: empty host".into());
+    }
+    let target = format!("{host}:{quic_port}");
+    let addr: SocketAddr = if let Ok(a) = target.parse() {
+        a
+    } else {
+        tokio::net::lookup_host(&target)
+            .await
+            .map_err(|e| format!("bad QUIC address: {e}"))?
+            .next()
+            .ok_or_else(|| format!("bad QUIC address: no DNS records for {target}"))?
+    };
+    let cfg = quic_client_config(insecure_tls, cert_pin_sha256)?;
     let mut endpoint = Endpoint::client("0.0.0.0:0".parse().unwrap())?;
     endpoint.set_default_client_config(cfg);
 

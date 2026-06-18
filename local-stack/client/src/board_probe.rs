@@ -1,5 +1,7 @@
 //! One-shot gRPC probe: GetStatus RTT, ConnectionProbe throughput, ListSessions + audit tail.
 
+use deploy_client::grpc_transport::endpoint_channel;
+use deploy_client::settings::BoardConfig;
 use deploy_client::config::{load_connection, normalize_endpoint, use_signed_requests};
 use deploy_auth::attach_auth_metadata;
 use deploy_auth::endpoints_equivalent_for_signing;
@@ -13,7 +15,6 @@ use serde::Serialize;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Endpoint;
 use tonic::Code;
 use tonic::Request;
 
@@ -111,9 +112,8 @@ pub async fn run_board_test_connect(
     let upload_total = (probe_upload_bytes.min(PROBE_MAX_UPLOAD)) as usize;
     let download_req = probe_download_bytes.min(PROBE_MAX_DOWNLOAD);
 
-    let channel = Endpoint::from_shared(endpoint.to_string())?
-        .connect()
-        .await?;
+    let board = BoardConfig::default();
+    let channel = endpoint_channel(endpoint, &board)?;
     let mut client = DeployServiceClient::new(channel)
         .max_decoding_message_size(CONNECTION_PROBE_GRPC_MAX_MSG)
         .max_encoding_message_size(CONNECTION_PROBE_GRPC_MAX_MSG);
@@ -206,8 +206,13 @@ pub async fn run_board_test_connect(
     let dl_mbps = mbps(dl_bits, rest_ms);
 
     if probe_json {
+        let transport = if endpoint.starts_with("https://") {
+            "grpc+tls"
+        } else {
+            "grpc+h2c"
+        };
         let out = ConnectionProbeJson {
-            transport: "grpc+h2c",
+            transport,
             get_status_rtt_ms: rtt_ms,
             connection_probe_upload_bytes: probe.upload_bytes,
             connection_probe_upload_ms: probe.upload_duration_ms,

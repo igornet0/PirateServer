@@ -311,7 +311,7 @@ pub async fn list_tree(
     {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name == RESERVED_TMP {
+        if name == RESERVED_TMP || is_archive_metadata_component(&name) {
             continue;
         }
         let full = e.path();
@@ -673,6 +673,18 @@ fn safe_inner_path(raw: &str) -> Result<String, PirateStorageError> {
     Ok(out.join("/"))
 }
 
+/// macOS/Windows archive junk: AppleDouble (`._*`), Finder zip folder, desktop metadata.
+fn is_archive_metadata_component(component: &str) -> bool {
+    component == "__MACOSX"
+        || component == ".AppleDouble"
+        || component.starts_with("._")
+        || matches!(component, ".DS_Store" | "Thumbs.db" | "desktop.ini")
+}
+
+fn should_skip_archive_metadata_entry(inner: &str) -> bool {
+    inner.split('/').any(is_archive_metadata_component)
+}
+
 fn join_target_rel(target_base: &str, inner: &str) -> String {
     let t = target_base.trim();
     if t.is_empty() {
@@ -814,6 +826,13 @@ fn extract_zip(
                 continue;
             }
         };
+        if should_skip_archive_metadata_entry(&inner) {
+            view
+                .warnings
+                .push(format!("skip metadata entry {inner:?}"));
+            view.skipped = view.skipped.saturating_add(1);
+            continue;
+        }
         let rel = join_target_rel(target_base, &inner);
         if let Err(e) = normalize_rel_path(&rel) {
             view
@@ -876,6 +895,13 @@ fn extract_tar_entries<R: std::io::Read>(
                 continue;
             }
         };
+        if should_skip_archive_metadata_entry(&inner) {
+            view
+                .warnings
+                .push(format!("skip metadata entry {inner:?}"));
+            view.skipped = view.skipped.saturating_add(1);
+            continue;
+        }
         let rel = join_target_rel(target_base, &inner);
         if let Err(e) = normalize_rel_path(&rel) {
             view
@@ -1036,5 +1062,68 @@ mod tests {
         assert!(super::is_supported_archive_name("x.zip"));
         assert!(super::is_supported_archive_name("A.TGZ"));
         assert!(!super::is_supported_archive_name("readme.txt"));
+    }
+
+    #[test]
+    fn skip_archive_metadata_entry() {
+        assert!(should_skip_archive_metadata_entry("._config.toml"));
+        assert!(should_skip_archive_metadata_entry("clients/._foo"));
+        assert!(should_skip_archive_metadata_entry("__MACOSX/foo"));
+        assert!(should_skip_archive_metadata_entry(".DS_Store"));
+        assert!(!should_skip_archive_metadata_entry("config.toml"));
+        assert!(!should_skip_archive_metadata_entry("clients"));
+        assert!(!should_skip_archive_metadata_entry("install.sh"));
+    }
+
+    #[test]
+    fn extract_tar_skips_macos_metadata() {
+        let t = tempfile::tempdir().expect("tmp");
+        let root = t.path();
+        let staging = root.join("_build");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("config.toml"), b"hello").unwrap();
+        fs::write(staging.join("._config.toml"), b"junk").unwrap();
+        let archive_path = root.join("bundle.tar");
+        {
+            let f = std::fs::File::create(&archive_path).unwrap();
+            let mut ar = tar::Builder::new(f);
+            ar.append_path_with_name(staging.join("config.toml"), "config.toml")
+                .unwrap();
+            ar.append_path_with_name(staging.join("._config.toml"), "._config.toml")
+                .unwrap();
+            ar.into_inner().unwrap();
+        }
+        let cfg = PirateStorageConfig {
+            root: root.to_path_buf(),
+            max_bytes: 0,
+            max_upload_bytes: 0,
+        };
+        let view = extract_archive_sync(
+            &cfg,
+            "bundle.tar",
+            None,
+            StorageExtractConflictMode::Overwrite,
+        )
+        .expect("extract");
+        assert!(view.skipped >= 1);
+        assert_eq!(view.extracted_files, 1);
+        assert!(root.join("config.toml").is_file());
+        assert!(!root.join("._config.toml").exists());
+    }
+
+    #[tokio::test]
+    async fn list_tree_hides_macos_metadata() {
+        let t = tempfile::tempdir().expect("tmp");
+        let root = t.path();
+        fs::write(root.join("._junk"), b"x").unwrap();
+        fs::write(root.join("real.txt"), b"y").unwrap();
+        let cfg = PirateStorageConfig {
+            root: root.to_path_buf(),
+            max_bytes: 0,
+            max_upload_bytes: 0,
+        };
+        let view = list_tree(&cfg, "").await.expect("list");
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].name, "real.txt");
     }
 }

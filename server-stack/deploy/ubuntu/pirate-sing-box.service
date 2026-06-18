@@ -1,0 +1,17 @@
+[Unit]
+Description=Pirate sing-box public ingress (VLESS/VMess from metadata DB)
+After=network-online.target deploy-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+EnvironmentFile=-/etc/pirate-ingress.env
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

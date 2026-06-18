@@ -137,17 +137,37 @@ pub fn substitute_cmd(cmd: &str, values: &BTreeMap<String, String>) -> Result<St
     Ok(out)
 }
 
-/// Resolve command: no-op when there are no placeholders; otherwise requires `values`.
+/// Resolve command: no-op when there are no placeholders; otherwise requires `values` and/or `defaults`.
 pub fn resolve_cmd_template(
     cmd: &str,
     values: Option<&BTreeMap<String, String>>,
+) -> Result<String, String> {
+    resolve_cmd_template_with_defaults(cmd, values, None)
+}
+
+/// Like [`resolve_cmd_template`] but fills missing placeholders from `defaults` first (user `values` override).
+pub fn resolve_cmd_template_with_defaults(
+    cmd: &str,
+    values: Option<&BTreeMap<String, String>>,
+    defaults: Option<&BTreeMap<String, String>>,
 ) -> Result<String, String> {
     let placeholders = parse_cmd_placeholders(cmd);
     if placeholders.is_empty() {
         return Ok(cmd.to_string());
     }
-    let map = values.ok_or_else(|| missing_placeholders_message(&placeholders))?;
-    substitute_cmd(cmd, map)
+    let mut merged = BTreeMap::new();
+    if let Some(d) = defaults {
+        merged.extend(d.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    if let Some(v) = values {
+        for (k, val) in v {
+            merged.insert(k.clone(), val.clone());
+        }
+    }
+    if merged.is_empty() {
+        return Err(missing_placeholders_message(&placeholders));
+    }
+    substitute_cmd(cmd, &merged)
 }
 
 fn missing_placeholders_message(placeholders: &[CmdPlaceholder]) -> String {
@@ -182,6 +202,27 @@ mod tests {
         let cmd = "make ARCH=${LINUX_ARCH} ${EXTRA}";
         let out = substitute_cmd(cmd, &v).unwrap();
         assert_eq!(out, "make ARCH=arm64 --verbose");
+    }
+
+    #[test]
+    fn resolve_with_defaults_fills_missing_placeholders() {
+        let mut defaults = BTreeMap::new();
+        defaults.insert("ARCH".into(), "AMD64".into());
+        let cmd = "make build ARCH=${ARCH}";
+        let out = resolve_cmd_template_with_defaults(cmd, None, Some(&defaults)).unwrap();
+        assert_eq!(out, "make build ARCH=AMD64");
+    }
+
+    #[test]
+    fn resolve_user_overrides_defaults() {
+        let mut defaults = BTreeMap::new();
+        defaults.insert("ARCH".into(), "AMD64".into());
+        let mut user = BTreeMap::new();
+        user.insert("ARCH".into(), "ARM64".into());
+        let cmd = "make build ARCH=${ARCH}";
+        let out =
+            resolve_cmd_template_with_defaults(cmd, Some(&user), Some(&defaults)).unwrap();
+        assert_eq!(out, "make build ARCH=ARM64");
     }
 
     #[test]

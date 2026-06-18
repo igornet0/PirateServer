@@ -2,7 +2,6 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::error;
@@ -11,7 +10,8 @@ use crate::metrics_http::ProxyTunnelMetrics;
 use crate::proxy_session;
 use crate::tunnel_flush::{flush_managed_tunnel_end, spawn_managed_checkpoint};
 use wire_protocol::{
-    encode_ack, StreamInitFrame, CMD_CONNECT, CMD_HEALTH_CHECK, ADDR_DOMAIN, ADDR_IPV4, ADDR_IPV6,
+    decode_datagram, encode_ack, encode_datagram, StreamInitFrame, CMD_CONNECT, CMD_HEALTH_CHECK,
+    CMD_UDP_ASSOCIATE, ADDR_DOMAIN, ADDR_IPV4, ADDR_IPV6, DEFAULT_MAX_DATAGRAM,
 };
 
 use super::context::QuicRawContext;
@@ -100,6 +100,35 @@ pub async fn run_raw_quic_relay(
         return;
     }
 
+    if frame.command == CMD_UDP_ASSOCIATE {
+        let connect_host =
+            crate::upstream_connect::resolve_connect_host(&ctx.expected_host);
+        let (udp, peer) = match crate::upstream_connect::open_upstream_udp(
+            &connect_host,
+            ctx.expected_port as u16,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
+                let _ = send
+                    .write_all(&encode_ack(false, Some(&e.display_message())))
+                    .await;
+                let _ = send.finish();
+                let _ = ctx.completion.send(());
+                return;
+            }
+        };
+        if send.write_all(&encode_ack(true, None)).await.is_err() {
+            metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
+            let _ = ctx.completion.send(());
+            return;
+        }
+        crate::quic::relay::run_quic_udp_stream_relay(send, recv, udp, peer, ctx, metrics).await;
+        return;
+    }
+
     if frame.command != CMD_CONNECT {
         let _ = send
             .write_all(&encode_ack(
@@ -126,25 +155,19 @@ pub async fn run_raw_quic_relay(
         return;
     }
 
-    let addr = format!("{}:{}", ctx.expected_host, ctx.expected_port);
-    let tcp = match tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::net::TcpStream::connect(&addr),
+    let connect_host =
+        crate::upstream_connect::resolve_connect_host(&ctx.expected_host);
+    let tcp = match crate::upstream_connect::connect_upstream(
+        &connect_host,
+        ctx.expected_port as u16,
     )
     .await
     {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
-            let _ = send.write_all(&encode_ack(false, Some(&e.to_string()))).await;
-            let _ = send.finish();
-            let _ = ctx.completion.send(());
-            return;
-        }
-        Err(_) => {
+        Ok(s) => s,
+        Err(e) => {
             metrics.tunnel_errors.fetch_add(1, Ordering::Relaxed);
             let _ = send
-                .write_all(&encode_ack(false, Some("connect timeout")))
+                .write_all(&encode_ack(false, Some(&e.display_message())))
                 .await;
             let _ = send.finish();
             let _ = ctx.completion.send(());
@@ -165,24 +188,15 @@ pub async fn run_raw_quic_relay(
     let policy_t_out = ctx.policy_for_task.clone();
     let base_in = ctx.base_in;
     let base_out = ctx.base_out;
-    let base_active_ms = ctx.base_active_ms;
-    let active_in = ctx.active.clone();
-    let active_out = ctx.active.clone();
-    let active_end = ctx.active.clone();
+    let session_active_in = ctx.session_active.clone();
+    let session_active_out = ctx.session_active.clone();
+    let session_active_end = ctx.session_active.clone();
 
     let mut checkpoint_jh: Option<tokio::task::JoinHandle<()>> = None;
     let mut checkpoint_shut: Option<tokio::sync::watch::Sender<bool>> = None;
     if let Some(ref cp) = ctx.managed_checkpoint {
         let cp = cp.clone();
-        let (jh, tx) = spawn_managed_checkpoint(
-            cp,
-            bytes_in.clone(),
-            bytes_out.clone(),
-            {
-                let active_c = active_end.clone();
-                move || active_c.lock().map(|a| a.accum_ms).unwrap_or(0)
-            },
-        );
+        let (jh, tx) = spawn_managed_checkpoint(cp, bytes_in.clone(), bytes_out.clone());
         checkpoint_jh = Some(jh);
         checkpoint_shut = Some(tx);
     }
@@ -209,8 +223,8 @@ pub async fn run_raw_quic_relay(
             bin_count.fetch_add(n as u64, Ordering::Relaxed);
             let mut traffic_exceeded = false;
             let mut budget_exceeded = false;
-            if let Ok(mut a) = active_in.lock() {
-                a.bump();
+            if let Some(ref sa) = session_active_in {
+                sa.bump();
                 if let Some(ref pol) = policy_t_in {
                     let bi = base_in + bin_count.load(Ordering::Relaxed);
                     let bo = base_out + bytes_out_in.load(Ordering::Relaxed);
@@ -218,8 +232,8 @@ pub async fn run_raw_quic_relay(
                     if !traffic_exceeded {
                         budget_exceeded = proxy_session::active_time_budget_exceeded(
                             pol,
-                            base_active_ms,
-                            a.accum_ms,
+                            sa.total_ms(),
+                            0,
                         );
                     }
                 }
@@ -241,16 +255,16 @@ pub async fn run_raw_quic_relay(
                 Ok(n) => {
                     bout_count.fetch_add(n as u64, Ordering::Relaxed);
                     let mut budget_exceeded = false;
-                    if let Ok(mut a) = active_out.lock() {
-                        a.bump();
+                    if let Some(ref sa) = session_active_out {
+                        sa.bump();
                         if let Some(ref pol) = policy_t_out {
                             let bi = base_in + bytes_in_for_out.load(Ordering::Relaxed);
                             let bo = base_out + bout_count.load(Ordering::Relaxed);
                             let _ = proxy_session::check_traffic_limits(pol, bi, bo);
                             budget_exceeded = proxy_session::active_time_budget_exceeded(
                                 pol,
-                                base_active_ms,
-                                a.accum_ms,
+                                sa.total_ms(),
+                                0,
                             );
                         }
                     }
@@ -283,9 +297,9 @@ async fn finish_quic_raw(ctx: QuicRawContext, metrics: Arc<ProxyTunnelMetrics>) 
     let bi = ctx.bytes_in.load(Ordering::Relaxed);
     let bo = ctx.bytes_out.load(Ordering::Relaxed);
     let active_ms_u64 = ctx
-        .active
-        .lock()
-        .map(|a| a.accum_ms)
+        .session_active
+        .as_ref()
+        .map(|sa| sa.total_ms())
         .unwrap_or(0);
 
     if let Some(ref cp) = ctx.managed_checkpoint {
@@ -332,4 +346,61 @@ async fn finish_quic_raw(ctx: QuicRawContext, metrics: Arc<ProxyTunnelMetrics>) 
     }
 
     let _ = ctx.completion.send(());
+}
+
+/// QUIC bi-stream UDP relay (length-prefixed datagrams after ack).
+pub async fn run_quic_udp_stream_relay(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    udp: tokio::net::UdpSocket,
+    peer: std::net::SocketAddr,
+    ctx: crate::quic::context::QuicRawContext,
+    metrics: Arc<ProxyTunnelMetrics>,
+) {
+    let max_dg = crate::upstream_connect::udp_max_datagram_from_env();
+    let udp = std::sync::Arc::new(udp);
+    let mut read_buf = vec![0u8; max_dg + 2];
+    let mut pending = Vec::new();
+    let mut udp_buf = vec![0u8; max_dg];
+
+    loop {
+        tokio::select! {
+            read = recv.read(&mut read_buf) => {
+                match read {
+                    Ok(Some(0)) | Ok(None) => break,
+                    Ok(Some(n)) => {
+                        pending.extend_from_slice(&read_buf[..n]);
+                        loop {
+                            match decode_datagram(&pending, max_dg) {
+                                Ok((consumed, payload)) => {
+                                    ctx.bytes_in.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                                    let _ = udp.send_to(payload, peer).await;
+                                    pending.drain(..consumed);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            recv_udp = udp.recv_from(&mut udp_buf) => {
+                match recv_udp {
+                    Ok((n, from)) if n > 0 && crate::upstream_connect::accept_udp_reply(peer, from) => {
+                        ctx.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
+                        let frame = match encode_datagram(&udp_buf[..n], max_dg) {
+                            Ok(f) => f,
+                            Err(_) => continue,
+                        };
+                        if send.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    finish_quic_raw(ctx, metrics).await;
 }

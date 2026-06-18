@@ -17,6 +17,11 @@ pub struct PirateManifest {
     #[serde(default)]
     pub start: CmdSection,
     #[serde(default)]
+    pub stop: CmdSection,
+    /// Incremental deploy: pack paths, merge unpack, carry from previous release, server-side `cmd`.
+    #[serde(default)]
+    pub update: UpdateSection,
+    #[serde(default)]
     pub services: ServicesSection,
     #[serde(default)]
     pub proxy: ProxySection,
@@ -73,6 +78,9 @@ pub struct ProjectSection {
     /// Relative path to dotenv used for local dev and packed into deploy artifacts; empty → `.env`.
     #[serde(default)]
     pub env_path: String,
+    /// Relative path (from release root) where a symlink to `[project].env_path` is created after unpack.
+    #[serde(default)]
+    pub env_link: String,
 }
 
 impl ProjectSection {
@@ -95,22 +103,76 @@ impl ProjectSection {
             t.to_string()
         }
     }
+
+    /// Trimmed `[project].env_link`, or `None` when unset/blank.
+    pub fn effective_env_link_rel(&self) -> Option<String> {
+        let t = self.env_link.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    }
+}
+
+pub fn validate_relative_project_path(field: &str, rel: &str) -> Result<(), String> {
+    let p = Path::new(rel);
+    if p.as_os_str().is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if p.is_absolute() {
+        return Err(format!("{field} must be a relative path"));
+    }
+    for c in p.components() {
+        use std::path::Component;
+        if matches!(c, Component::ParentDir) {
+            return Err(format!("{field} must not contain '..'"));
+        }
+    }
+    Ok(())
 }
 
 /// Join `project_root` with `[project].env_path` (default `.env`). Fails on absolute paths or `..`.
 pub fn resolve_project_env_join(project_root: &Path, manifest: &PirateManifest) -> Result<PathBuf, String> {
     let rel = manifest.project.effective_env_path_rel();
-    let p = Path::new(&rel);
-    if p.is_absolute() {
-        return Err("project.env_path must be a relative path".to_string());
-    }
-    for c in p.components() {
-        use std::path::Component;
-        if matches!(c, Component::ParentDir) {
-            return Err("project.env_path must not contain '..'".to_string());
-        }
-    }
+    validate_relative_project_path("project.env_path", &rel)?;
     Ok(project_root.join(&rel))
+}
+
+/// Join `project_root` with `[project].env_link`. Fails when unset or invalid.
+pub fn resolve_project_env_link_join(
+    project_root: &Path,
+    manifest: &PirateManifest,
+) -> Result<PathBuf, String> {
+    let rel = manifest
+        .project
+        .effective_env_link_rel()
+        .ok_or_else(|| "project.env_link is empty".to_string())?;
+    validate_relative_project_path("project.env_link", &rel)?;
+    Ok(project_root.join(&rel))
+}
+
+/// Relative path from `from_dir` to `to` (both under the same tree; no `..` in inputs).
+pub fn relative_path_from_to(from_dir: &Path, to: &Path) -> PathBuf {
+    use std::path::Component;
+    let skip_cur = |c: Component<'_>| !matches!(c, Component::CurDir);
+    let from_comps: Vec<_> = from_dir.components().filter(|c| skip_cur(*c)).collect();
+    let to_comps: Vec<_> = to.components().filter(|c| skip_cur(*c)).collect();
+    let mut i = 0usize;
+    while i < from_comps.len() && i < to_comps.len() && from_comps[i] == to_comps[i] {
+        i += 1;
+    }
+    let mut rel = PathBuf::new();
+    for _ in i..from_comps.len() {
+        rel.push("..");
+    }
+    for c in &to_comps[i..] {
+        rel.push(c);
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    rel
 }
 
 /// Join `project_root` with `[proxy].nginx_conf_path`. Fails on absolute paths or `..`.
@@ -154,6 +216,81 @@ pub struct CmdSection {
     /// Relative file/dir paths to package for release (optional multiple outputs).
     #[serde(default)]
     pub output_paths: Vec<String>,
+}
+
+/// `[update.shared]` — persistent dirs under `{project_root}/shared/`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateSharedSection {
+    /// Directory names created under `shared/` (e.g. `data`, `uploads`).
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Symlinks into each release: `"<release_rel>:<shared_name>"` (e.g. `".release/data:data"`).
+    #[serde(default)]
+    pub link_into_release: Vec<String>,
+}
+
+/// `[update]` — incremental deploy and server-side post-unpack hook.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateSection {
+    #[serde(default)]
+    pub cmd: String,
+    #[serde(default)]
+    pub output_path: String,
+    #[serde(default)]
+    pub output_paths: Vec<String>,
+    /// `merge` | `replace` | empty (auto: merge when a previous release exists).
+    #[serde(default)]
+    pub strategy: String,
+    /// Relative paths copied from `releases/<prev>/` into the new release before/after unpack.
+    #[serde(default)]
+    pub carry_paths: Vec<String>,
+    /// When false, carry does not overwrite paths already present in the new release.
+    #[serde(default)]
+    pub carry_overwrite: bool,
+    #[serde(default)]
+    pub shared: UpdateSharedSection,
+}
+
+/// Unpack strategy for a deploy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateUnpackStrategy {
+    Merge,
+    Replace,
+}
+
+impl UpdateSection {
+    pub fn is_configured(&self) -> bool {
+        !self.cmd.trim().is_empty()
+            || !self.output_path.trim().is_empty()
+            || !self.output_paths.iter().any(|p| !p.trim().is_empty())
+            || !self.carry_paths.is_empty()
+            || !self.strategy.trim().is_empty()
+            || !self.shared.paths.is_empty()
+            || !self.shared.link_into_release.is_empty()
+    }
+}
+
+/// Parse `link_into_release` entry: `release_rel:shared_name`.
+pub fn parse_shared_link_spec(spec: &str) -> Result<(String, String), String> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Err("link_into_release entry must not be empty".to_string());
+    }
+    let (release_rel, shared_name) = s
+        .split_once(':')
+        .ok_or_else(|| format!("link_into_release must be release_rel:shared_name, got `{s}`"))?;
+    let release_rel = release_rel.trim();
+    let shared_name = shared_name.trim();
+    if release_rel.is_empty() || shared_name.is_empty() {
+        return Err(format!("link_into_release must be release_rel:shared_name, got `{s}`"));
+    }
+    validate_relative_project_path("update.shared.link_into_release (release)", release_rel)?;
+    if shared_name.contains('/') || shared_name.contains('\\') || shared_name.contains("..") {
+        return Err(format!(
+            "shared name in link_into_release must be a single segment: `{shared_name}`"
+        ));
+    }
+    Ok((release_rel.to_string(), shared_name.to_string()))
 }
 
 /// Host-side language/runtime hints under `[services.server]` (not inside the app container).
@@ -276,7 +413,7 @@ pub struct ProxySection {
     /// Location paths (e.g. `/api`, `/ws`) that need WebSocket upgrade headers in nginx.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub websocket_paths: Vec<String>,
-    /// Relative path to a custom nginx template (placeholders `<PATH_PROJECT>`, `<VERSION>`, `<RELEASE_ROOT>`).
+    /// Relative path to a custom nginx template (placeholders `<PATH_PROJECT>`, `<VERSION>`, `<RELEASE_ROOT>`, `<DOMAIN>`).
     #[serde(default)]
     pub nginx_conf_path: String,
     /// Apply vhost to nginx after deploy. When unset in TOML, defaults to true if `nginx_conf_path` is set.
@@ -342,6 +479,31 @@ pub fn normalize_network_mode(mode: &str) -> &str {
 pub fn is_static_nginx_edge(m: &PirateManifest) -> bool {
     let t = m.proxy.r#type.trim().to_ascii_lowercase();
     (t == "nginx-front" || t == "nginx-static") && m.proxy.has_custom_nginx_template()
+}
+
+/// Strip URL scheme and trailing slash from a domain/host string.
+pub fn normalize_domain_host(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("https://") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        s = rest;
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+/// Primary hostname for `<DOMAIN>` in custom nginx templates: `[network.access].domain`, else `[proxy].domain`.
+pub fn manifest_nginx_primary_domain(m: &PirateManifest) -> Option<String> {
+    let primary = normalize_domain_host(&m.network.access.domain);
+    if !primary.is_empty() {
+        return Some(primary);
+    }
+    let fallback = normalize_domain_host(&m.proxy.domain);
+    if fallback.is_empty() {
+        None
+    } else {
+        Some(fallback)
+    }
 }
 
 /// Public hostnames: `[network.access]` first, else `[proxy].domain`.
@@ -490,6 +652,7 @@ impl PirateManifest {
                 version: "0.1.0".to_string(),
                 deploy_project_id: String::new(),
                 env_path: String::new(),
+                env_link: String::new(),
             },
             runtime: RuntimeSection {
                 r#type: runtime_type.to_string(),
@@ -498,6 +661,8 @@ impl PirateManifest {
             build,
             test,
             start,
+            stop: CmdSection::default(),
+            update: UpdateSection::default(),
             services: ServicesSection::default(),
             proxy: ProxySection {
                 r#type: "nginx".to_string(),
@@ -539,6 +704,19 @@ impl PirateManifest {
 
     pub fn effective_nginx_auto_apply(&self) -> bool {
         self.proxy.effective_nginx_auto_apply()
+    }
+
+    /// Validate optional `[project].env_link` (relative path, distinct from `env_path`).
+    pub fn validate_env_link(&self) -> Result<(), String> {
+        let Some(link_rel) = self.project.effective_env_link_rel() else {
+            return Ok(());
+        };
+        validate_relative_project_path("project.env_link", &link_rel)?;
+        let env_rel = self.project.effective_env_path_rel();
+        if link_rel == env_rel {
+            return Err("project.env_link must differ from project.env_path".to_string());
+        }
+        Ok(())
     }
 
     pub fn validate_network_proxy(&self) -> Result<(), String> {
@@ -589,21 +767,84 @@ impl PirateManifest {
 
     /// Ordered unique release outputs from `[build].output_path[s]`.
     pub fn release_output_paths(&self) -> Vec<String> {
-        let mut out = Vec::<String>::new();
-        if !self.build.output_path.trim().is_empty() {
-            out.push(self.build.output_path.trim().to_string());
+        collect_output_paths(&self.build.output_path, &self.build.output_paths)
+    }
+
+    /// Ordered unique pack paths from `[update].output_path[s]`.
+    pub fn release_update_output_paths(&self) -> Vec<String> {
+        collect_output_paths(&self.update.output_path, &self.update.output_paths)
+    }
+
+    /// Pack paths for deploy: incremental uses `[update]` when set, else `[build]`.
+    pub fn release_output_paths_for_deploy(&self, incremental: bool) -> Vec<String> {
+        if incremental {
+            let u = self.release_update_output_paths();
+            if !u.is_empty() {
+                return u;
+            }
         }
-        for p in &self.build.output_paths {
-            let t = p.trim();
+        self.release_output_paths()
+    }
+
+    /// Resolve unpack strategy from `[update].strategy` and whether a previous release exists.
+    pub fn effective_unpack_strategy(&self, has_previous_release: bool) -> UpdateUnpackStrategy {
+        match self.update.strategy.trim().to_ascii_lowercase().as_str() {
+            "merge" => UpdateUnpackStrategy::Merge,
+            "replace" => UpdateUnpackStrategy::Replace,
+            _ => {
+                if has_previous_release && self.update.is_configured() {
+                    UpdateUnpackStrategy::Merge
+                } else if has_previous_release && !self.update.carry_paths.is_empty() {
+                    UpdateUnpackStrategy::Merge
+                } else {
+                    UpdateUnpackStrategy::Replace
+                }
+            }
+        }
+    }
+
+    /// Validate `[update].carry_paths` and `[update.shared]`.
+    pub fn validate_update(&self) -> Result<(), String> {
+        for rel in &self.update.carry_paths {
+            let t = rel.trim();
             if t.is_empty() {
                 continue;
             }
-            if !out.iter().any(|x| x == t) {
-                out.push(t.to_string());
+            validate_relative_project_path("update.carry_paths", t)?;
+        }
+        for rel in &self.update.shared.paths {
+            let t = rel.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.contains('/') || t.contains('\\') || t.contains("..") {
+                return Err(format!(
+                    "update.shared.paths entry must be a single directory name: `{t}`"
+                ));
             }
         }
-        out
+        for spec in &self.update.shared.link_into_release {
+            parse_shared_link_spec(spec)?;
+        }
+        Ok(())
     }
+}
+
+fn collect_output_paths(single: &str, list: &[String]) -> Vec<String> {
+    let mut out = Vec::<String>::new();
+    if !single.trim().is_empty() {
+        out.push(single.trim().to_string());
+    }
+    for p in list {
+        let t = p.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
 }
 
 fn default_runtime_version(runtime_type: &str) -> String {
@@ -730,6 +971,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_stop_section() {
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+
+[start]
+cmd = "cd .release && ./run.sh start"
+
+[stop]
+cmd = "cd .release && ./run.sh stop"
+"#,
+        )
+        .expect("parse");
+        assert_eq!(m.start.cmd, "cd .release && ./run.sh start");
+        assert_eq!(m.stop.cmd, "cd .release && ./run.sh stop");
+        let s = m.to_toml_string().expect("toml");
+        let m2 = PirateManifest::parse(&s).expect("roundtrip");
+        assert_eq!(m2.stop.cmd, m.stop.cmd);
+    }
+
+    #[test]
     fn parse_services_server_node() {
         let m = PirateManifest::parse(
             r#"
@@ -748,6 +1011,56 @@ node = "latest"
     }
 
     #[test]
+    fn parse_update_section_and_shared() {
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+
+[update]
+cmd = "echo migrate"
+output_path = ".release"
+carry_paths = [".env", "data"]
+strategy = "merge"
+
+[update.shared]
+paths = ["data"]
+link_into_release = [".release/data:data"]
+"#,
+        )
+        .expect("parse");
+        assert_eq!(m.update.cmd, "echo migrate");
+        assert_eq!(m.release_update_output_paths(), vec![".release"]);
+        assert_eq!(m.update.carry_paths, vec![".env", "data"]);
+        m.validate_update().expect("valid");
+        assert_eq!(
+            m.effective_unpack_strategy(true),
+            UpdateUnpackStrategy::Merge
+        );
+        assert_eq!(
+            m.effective_unpack_strategy(false),
+            UpdateUnpackStrategy::Merge
+        );
+    }
+
+    #[test]
+    fn release_output_paths_for_deploy_incremental() {
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+[build]
+output_path = "full"
+[update]
+output_path = "partial"
+"#,
+        )
+        .expect("parse");
+        assert_eq!(m.release_output_paths_for_deploy(true), vec!["partial"]);
+        assert_eq!(m.release_output_paths_for_deploy(false), vec!["full"]);
+    }
+
+    #[test]
     fn release_output_paths_merges_single_and_list() {
         let m = PirateManifest::parse(
             r#"
@@ -762,6 +1075,127 @@ output_paths = ["dist", "public"]
         )
         .expect("parse");
         assert_eq!(m.release_output_paths(), vec!["dist", "public"]);
+    }
+
+    #[test]
+    fn manifest_nginx_primary_domain_prefers_network_access() {
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+[network.access]
+domain = "auth.example.com"
+[proxy]
+domain = "https://proxy.example.com"
+"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            manifest_nginx_primary_domain(&m).as_deref(),
+            Some("auth.example.com")
+        );
+    }
+
+    #[test]
+    fn manifest_nginx_primary_domain_falls_back_to_proxy() {
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+[proxy]
+domain = "https://auth.example.com/"
+"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            manifest_nginx_primary_domain(&m).as_deref(),
+            Some("auth.example.com")
+        );
+    }
+
+    #[test]
+    fn authservice_manifest_validates_for_wan_deploy() {
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "AuthService"
+version = "0.1.0"
+env_path = "./.env.prod"
+env_link = ".release/.env"
+
+[runtime]
+type = "rust"
+version = "1.88"
+
+[build]
+cmd = "make build"
+output_path = ".release"
+
+[start]
+cmd = "cd .release && ./bin/auth_service"
+
+[services]
+postgres = true
+redis = true
+
+[services.api]
+type = "http"
+port = 8880
+
+[proxy]
+type = "nginx"
+domain = "auth.ai-spbholding.ru"
+enabled = true
+backend = "nginx"
+nginx_conf_path = "./pirate-nginx-snippet.conf"
+nginx_auto_apply = true
+
+[network]
+mode = "wan"
+
+[network.access]
+public = true
+domain = "auth.ai-spbholding.ru"
+domains = ["aauth.ai-spbholding.ru", "auth.24ai-spbconsult.ru"]
+
+[health]
+kind = "http"
+path = "/health"
+port = 8880
+"#,
+        )
+        .expect("parse");
+        assert!(m.validate_env_link().is_ok());
+        assert!(m.validate_network_proxy().is_ok());
+        assert_eq!(
+            manifest_nginx_primary_domain(&m).as_deref(),
+            Some("auth.ai-spbholding.ru")
+        );
+    }
+
+    #[test]
+    fn validate_env_link_rejects_same_as_env_path() {
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+env_path = ".env.prod"
+env_link = ".env.prod"
+"#,
+        )
+        .expect("parse");
+        assert!(m.validate_env_link().is_err());
+    }
+
+    #[test]
+    fn relative_path_from_to_env_link() {
+        let root = Path::new("/var/pirate/releases/0.1.0");
+        let from = root.join(".release");
+        let to = root.join(".env.prod");
+        assert_eq!(
+            relative_path_from_to(&from, &to),
+            PathBuf::from("../.env.prod")
+        );
     }
 
     #[test]

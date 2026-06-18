@@ -315,12 +315,8 @@ fn apply_control_api_hint_from_status(r: &StatusResponse) {
         let _ = save_control_api_direct_url_hint("");
     }
 
+    // Public URL only — never promote loopback/direct (e.g. http://127.0.0.1:8080) to desktop base.
     let chosen_raw = r.control_api_http_url.trim();
-    let chosen_raw = if !chosen_raw.is_empty() {
-        chosen_raw
-    } else {
-        r.control_api_http_url_direct.trim()
-    };
     if chosen_raw.is_empty() {
         return;
     }
@@ -378,6 +374,13 @@ fn grpc_connect_result(endpoint: String, r: StatusResponse) -> GrpcConnectResult
         control_api_http_url_direct: r.control_api_http_url_direct,
         max_upload_bytes: (r.max_upload_bytes > 0).then_some(r.max_upload_bytes),
     }
+}
+
+/// Ed25519 public key (base64url) for VPN session provisioning (`recipient_client_pubkey_b64`).
+pub fn show_identity_pubkey_b64() -> Result<String, String> {
+    let path = signing_identity_path()?;
+    let sk = load_or_create_identity(&path).map_err(|e| e.to_string())?;
+    Ok(pubkey_b64_url(&sk))
 }
 
 /// When the saved connection is paired, returns the client signing key for gRPC auth.
@@ -541,6 +544,17 @@ pub fn load_control_api_base() -> Option<String> {
     }
 }
 
+/// Clear manual control-api base mode so the next successful GetStatus can auto-apply the public URL.
+pub fn reset_control_api_base_auto() -> Result<(), String> {
+    let c = desktop_store::open().map_err(|e| e.to_string())?;
+    c.execute(
+        "UPDATE connection SET control_api_base_mode = ?1 WHERE id = 1",
+        params![CONTROL_API_BASE_MODE_AUTO],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Persist control-api HTTP base (e.g. `http://192.168.0.30:8080`). Empty string clears.
 /// Changing the base URL clears a stored control-api JWT (session is host-specific).
 pub fn set_control_api_base(url: &str) -> Result<(), String> {
@@ -570,6 +584,7 @@ fn set_control_api_base_with_mode(url: &str, mode: &str) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     if old.as_ref().map(|s| s.as_str()) != Some(new_base.as_str()) {
+        // Clear legacy connection-row JWT only; per-base tokens stay in control_api_auth.
         let _ = clear_control_api_jwt();
     }
     Ok(())
@@ -620,12 +635,35 @@ pub fn control_api_recent_restart_hint() -> bool {
     until > now_ms()
 }
 
+fn normalize_control_api_base(base: &str) -> String {
+    base.trim().trim_end_matches('/').to_string()
+}
+
 /// Stored JWT from control-api `POST /api/v1/auth/login` and absolute expiry (ms since epoch).
 pub(crate) fn save_control_api_jwt(token: &str, expires_at_ms: i64) -> Result<(), String> {
     let c = desktop_store::open().map_err(|e| e.to_string())?;
     c.execute(
         "UPDATE connection SET control_api_jwt = ?1, control_api_jwt_expires_at_ms = ?2 WHERE id = 1",
         params![token.trim(), expires_at_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn save_control_api_jwt_for_base(
+    base_url: &str,
+    token: &str,
+    expires_at_ms: i64,
+) -> Result<(), String> {
+    let base = normalize_control_api_base(base_url);
+    if base.is_empty() {
+        return Err("control-api base URL is empty".into());
+    }
+    let c = desktop_store::open().map_err(|e| e.to_string())?;
+    c.execute(
+        "INSERT INTO control_api_auth (base_url, jwt, expires_at_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(base_url) DO UPDATE SET jwt = excluded.jwt, expires_at_ms = excluded.expires_at_ms",
+        params![base, token.trim(), expires_at_ms],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -641,11 +679,39 @@ pub(crate) fn clear_control_api_jwt() -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn clear_control_api_jwt_for_base(base_url: &str) -> Result<(), String> {
+    let base = normalize_control_api_base(base_url);
+    if base.is_empty() {
+        return Ok(());
+    }
+    let c = desktop_store::open().map_err(|e| e.to_string())?;
+    c.execute(
+        "DELETE FROM control_api_auth WHERE base_url = ?1",
+        params![base],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn load_control_api_jwt() -> Option<(String, i64)> {
     let c = desktop_store::open().ok()?;
     c.query_row(
         "SELECT control_api_jwt, control_api_jwt_expires_at_ms FROM connection WHERE id = 1",
         [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .ok()
+}
+
+pub(crate) fn load_control_api_jwt_for_base(base_url: &str) -> Option<(String, i64)> {
+    let base = normalize_control_api_base(base_url);
+    if base.is_empty() {
+        return None;
+    }
+    let c = desktop_store::open().ok()?;
+    c.query_row(
+        "SELECT jwt, expires_at_ms FROM control_api_auth WHERE base_url = ?1",
+        params![base],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
     )
     .ok()

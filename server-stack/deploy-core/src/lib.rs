@@ -1,22 +1,37 @@
 //! Shared deployment root layout, version validation, and [`AppState`] for the deploy service.
 
+pub mod dev_shell_path;
+pub use dev_shell_path::{dev_shell_env_overrides, effective_home_dir, path_for_dev_shell};
+pub mod catalog_names;
 pub mod cmd_template;
 pub mod display_stream;
 pub mod host_service_requirements;
 pub mod listen_port_inspect;
 pub mod listen_port_owner;
 pub use cmd_template::{
-    merge_cmd_placeholders, parse_cmd_placeholders, resolve_cmd_template, substitute_cmd,
-    CmdPlaceholder,
+    merge_cmd_placeholders, parse_cmd_placeholders, resolve_cmd_template,
+    resolve_cmd_template_with_defaults, substitute_cmd, CmdPlaceholder,
 };
 pub use host_service_requirements::required_host_service_ids;
+pub use host_platform::{
+    host_cmd_vars_from_platform, host_cmd_vars_from_stack_manifest_json,
+    manifest_needs_server_host_vars, manifest_strings_for_cmd_substitution, merge_cmd_vars,
+    normalize_deploy_arch, normalize_deploy_os, strings_need_server_host_vars,
+};
+pub mod host_platform;
 pub mod manifest_diagnose;
 pub mod nginx_snippet;
 pub mod nginx_template;
 pub mod nginx_vhost_state;
 pub mod pirate_project;
+pub mod release_apply;
+pub mod shared_layout;
 pub mod process_manager;
+pub use process_manager::{
+    run_manifest_cmd, run_update_cmd, DEFAULT_MANIFEST_CMD_TIMEOUT, DEFAULT_UPDATE_CMD_TIMEOUT,
+};
 pub mod sandbox;
+pub mod session_policy;
 
 /// Cargo package version of this crate (linked into `pirate` / deploy clients).
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -118,6 +133,16 @@ pub fn release_dir_for_version(root: &Path, version: &str) -> PathBuf {
     releases_dir(root).join(version)
 }
 
+/// Long-lived project data outside versioned `releases/` (see `[update.shared]`).
+pub fn shared_dir(root: &Path) -> PathBuf {
+    root.join("shared")
+}
+
+pub use release_apply::{apply_release_artifact, copy_tree_selective, ApplyReleaseOptions, ApplyReleaseOutcome};
+pub use pirate_project::{
+    parse_shared_link_spec, UpdateSection, UpdateSharedSection, UpdateUnpackStrategy,
+};
+
 pub fn read_current_version_from_symlink(root: &Path) -> Option<String> {
     let link = root.join("current");
     let target = std::fs::read_link(&link).ok()?;
@@ -179,6 +204,30 @@ pub fn read_host_stack_ui_flags() -> (bool, Option<bool>) {
         Err(_) => false,
     };
     (dash, host_nginx_pirate_site_enabled())
+}
+
+/// Runtime OS of the deploy-server host (`linux`, `macos`, `windows`, …).
+pub fn host_os() -> &'static str {
+    std::env::consts::OS
+}
+
+/// Runtime CPU architecture of the deploy-server host (`x86_64`, `aarch64`, …).
+pub fn host_arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
+/// Inject runtime `os` and `arch` into stack manifest JSON for `GetServerStackInfo`.
+pub fn enrich_stack_manifest_json(raw: Option<String>) -> Option<String> {
+    let os = host_os();
+    let arch = host_arch();
+    let mut val = match raw {
+        Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).ok()?,
+        _ => serde_json::Value::Object(serde_json::Map::new()),
+    };
+    let obj = val.as_object_mut()?;
+    obj.insert("os".into(), os.into());
+    obj.insert("arch".into(), arch.into());
+    serde_json::to_string(&val).ok()
 }
 
 /// Contents of `server-stack-version` when present and non-empty after trim.
@@ -288,6 +337,34 @@ CONTROL_UI_ADMIN_PASSWORD=pw
         assert!(!pirate_deploy_env_dashboard_enabled(
             "CONTROL_API_JWT_SECRET=\nCONTROL_UI_ADMIN_USERNAME=a\nCONTROL_UI_ADMIN_PASSWORD=b"
         ));
+    }
+
+    #[test]
+    fn enrich_stack_manifest_json_injects_os_and_arch() {
+        let raw = r#"{"deploy_server":"0.1.8","control_api":"0.1.6"}"#;
+        let out = enrich_stack_manifest_json(Some(raw.to_string())).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["deploy_server"], "0.1.8");
+        assert_eq!(val["os"], host_os());
+        assert_eq!(val["arch"], host_arch());
+    }
+
+    #[test]
+    fn enrich_stack_manifest_json_overrides_stale_os_arch() {
+        let raw = r#"{"os":"old","arch":"old"}"#;
+        let out = enrich_stack_manifest_json(Some(raw.to_string())).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["os"], host_os());
+        assert_eq!(val["arch"], host_arch());
+    }
+
+    #[test]
+    fn enrich_stack_manifest_json_minimal_when_missing() {
+        let out = enrich_stack_manifest_json(None).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["os"], host_os());
+        assert_eq!(val["arch"], host_arch());
+        assert_eq!(val.as_object().unwrap().len(), 2);
     }
 
     #[test]

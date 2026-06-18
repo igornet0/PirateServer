@@ -11,6 +11,7 @@ import type {
   GrpcSessionPeerView,
   StatusView,
 } from "../api/types.js";
+import { formatNetworkError } from "../api/format-network-error.js";
 import { ApiRequestError } from "../api/types.js";
 import { t } from "../i18n/index.js";
 
@@ -24,9 +25,12 @@ function escapeHtml(s: string): string {
 
 function formatErr(e: unknown): string {
   if (e instanceof ApiRequestError) {
+    if (e.status === 0) {
+      return e.message;
+    }
     return `${e.message} (${e.status}${e.code ? ` / ${e.code}` : ""})`;
   }
-  return String(e);
+  return formatNetworkError(e);
 }
 
 function formatSessionsTime(iso: string): string {

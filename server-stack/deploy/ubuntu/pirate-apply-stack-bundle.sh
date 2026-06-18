@@ -66,6 +66,11 @@ fi
 echo "==> install binaries -> /usr/local/bin"
 install -m 0755 "$BIN_DIR/deploy-server" /usr/local/bin/deploy-server
 install -m 0755 "$BIN_DIR/control-api" /usr/local/bin/control-api
+if command -v strings >/dev/null 2>&1; then
+  if ! strings /usr/local/bin/control-api 2>/dev/null | grep -q 'sing_box_ingress'; then
+    echo "warning: control-api lacks sing_box_ingress (bundle built from outdated server-stack); host-services Install for sing-box will fail until you rebuild and re-apply OTA" >&2
+  fi
+fi
 install -m 0755 "$BIN_DIR/client" /usr/local/bin/client
 # Must match install.sh: OTA previously refreshed only `client`, leaving a stale `pirate` ELF
 # when the host was installed from a bundle that shipped both names.
@@ -87,6 +92,13 @@ if [[ -f "$BIN_DIR/stack-tun-api" ]]; then
   chown pirate:pirate /var/lib/pirate/stack-tun-api
   chmod 0750 /var/lib/pirate/stack-tun-api
 fi
+if [[ -f "$BIN_DIR/ingress-manager" ]]; then
+  echo "==> install ingress-manager (sing-box config gen) -> /usr/local/bin"
+  install -m 0755 "$BIN_DIR/ingress-manager" /usr/local/bin/ingress-manager
+  mkdir -p /etc/sing-box/certs
+  chmod 750 /etc/sing-box /etc/sing-box/certs 2>/dev/null || true
+  chown root:pirate /etc/sing-box /etc/sing-box/certs 2>/dev/null || true
+fi
 
 UI_SRC="$BUNDLE_ROOT/share/ui/dist"
 if [[ -f "$UI_SRC/index.html" ]]; then
@@ -102,11 +114,14 @@ fi
 
 SYSTEMD_SRC="$BUNDLE_ROOT/systemd"
 if [[ -d "$SYSTEMD_SRC" ]]; then
-  for u in deploy-server.service control-api.service pirate-host-agent.service pirate-stack-tun-api.service; do
+  for u in deploy-server.service control-api.service pirate-host-agent.service pirate-stack-tun-api.service pirate-sing-box.service; do
     if [[ ! -f "$SYSTEMD_SRC/$u" ]]; then
       continue
     fi
     if [[ "$u" == "pirate-stack-tun-api.service" ]] && [[ ! -f /usr/local/bin/stack-tun-api ]]; then
+      continue
+    fi
+    if [[ "$u" == "pirate-sing-box.service" ]] && [[ ! -f /usr/local/bin/ingress-manager ]]; then
       continue
     fi
     install -m 0644 "$SYSTEMD_SRC/$u" "/etc/systemd/system/$u"

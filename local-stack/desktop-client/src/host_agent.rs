@@ -123,6 +123,20 @@ pub fn host_agent_upload_server_stack(
     tarball_path: &std::path::Path,
     version: &str,
 ) -> Result<String, String> {
+    host_agent_upload_server_stack_with_progress(base_url, token, tarball_path, version, &mut |_, _| {})
+}
+
+/// Same as [`host_agent_upload_server_stack`] with `(sent, total)` progress during read + upload.
+pub fn host_agent_upload_server_stack_with_progress<F>(
+    base_url: &str,
+    token: &str,
+    tarball_path: &std::path::Path,
+    version: &str,
+    mut on_progress: F,
+) -> Result<String, String>
+where
+    F: FnMut(u64, u64),
+{
     let base = normalize_base(base_url);
     if base.is_empty() {
         return Err("host agent base URL is empty".into());
@@ -131,8 +145,19 @@ pub fn host_agent_upload_server_stack(
         return Err("host agent token is empty".into());
     }
     let mut file = fs::File::open(tarball_path).map_err(|e| e.to_string())?;
+    let total = file.metadata().map_err(|e| e.to_string())?.len();
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let mut chunk = [0u8; 1024 * 1024];
+    let mut read: u64 = 0;
+    loop {
+        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        read += n as u64;
+        on_progress(read.min(total), total.max(1));
+    }
     let digest = Sha256::digest(&buf);
     let sha_hex = hex::encode(digest);
 
@@ -149,6 +174,7 @@ pub fn host_agent_upload_server_stack(
     );
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
 
+    on_progress(total.saturating_mul(9) / 10, total.max(1));
     let r = c
         .post(&url)
         .headers(headers)
@@ -164,5 +190,6 @@ pub fn host_agent_upload_server_stack(
             text.chars().take(800).collect::<String>()
         ));
     }
+    on_progress(total, total.max(1));
     Ok(text)
 }

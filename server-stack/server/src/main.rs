@@ -4,13 +4,18 @@ mod admin_seed;
 mod auth;
 mod benchmark;
 mod deploy_service;
+mod egress_policy;
+mod p2p_guard;
+mod upstream_connect;
 mod tunnel_admission;
 mod tunnel_flush;
 mod tunnel_registry;
+mod udp_relay;
 mod wire_relay;
 mod metrics_http;
 mod proxy_session;
 mod quic;
+mod session_active;
 mod session_audit;
 mod ssl;
 
@@ -230,6 +235,34 @@ fn validate_dashboard_username(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_loopback_grpc_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    matches!(h.as_str(), "127.0.0.1" | "::1" | "localhost" | "0.0.0.0")
+}
+
+/// Warn when advertising a remote plaintext gRPC URL (strict TLS clients will refuse it).
+fn warn_if_insecure_public_grpc_url(url: &str, allow_unauthenticated: bool) {
+    if allow_unauthenticated {
+        return;
+    }
+    let u = url.trim();
+    if !u.starts_with("http://") {
+        return;
+    }
+    let rest = u.strip_prefix("http://").unwrap_or(u);
+    let host = rest
+        .split(|c| c == ':' || c == '/')
+        .next()
+        .unwrap_or(rest);
+    if is_loopback_grpc_host(host) {
+        return;
+    }
+    warn!(
+        public_url = %u,
+        "DEPLOY_GRPC_PUBLIC_URL uses plaintext http:// for a remote host; strict TLS clients require https:// (terminate TLS on nginx/stream and set DEPLOY_GRPC_PUBLIC_URL=https://...)"
+    );
+}
+
 fn grpc_host_from_public_url(url: &str) -> String {
     let u = url.trim();
     let rest = u
@@ -445,6 +478,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("http://127.0.0.1:{}", args.port)
     });
 
+    warn_if_insecure_public_grpc_url(&public_url, allow_insecure);
+
     if let Some(ref sa) = server_auth {
         let code = sa.pairing_code.read().clone();
         let bundle = format_install_bundle(&sa.server_pubkey_b64, &public_url, &code);
@@ -546,6 +581,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         quic_dataplane,
         args.nginx_apply_site_script,
         args.nginx_ops_script,
+        Arc::new(crate::session_active::SessionActiveRegistry::new()),
     ));
 
     let listener = TcpListener::bind(addr).await?;

@@ -12,11 +12,16 @@ import {
   Server,
   HardDrive,
 } from "lucide-react";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { OperationProgressOverlay } from "./components/OperationProgress";
+import { storageDownloadUiPercent, storageUploadUiPercent } from "./progress/types";
+import type { OperationProgressPayload } from "./progress/types";
 import { DatabasesPanel, type HostDatabaseInstance } from "./DatabasesPanel";
 import { DbExplorerPanel } from "./dbExplorer/DbExplorerPanel";
 import { useI18n } from "./i18n";
+import { useStorageFileDrop } from "./storage/useStorageFileDrop";
 import { ModalDialog } from "./ui/ModalDialog";
 
 type StorageEntry = {
@@ -195,6 +200,14 @@ export function StoragePanel() {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteRecursive, setDeleteRecursive] = useState(false);
   const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadProgressDetail, setUploadProgressDetail] = useState<string | null>(null);
+  const [uploadProgressTitle, setUploadProgressTitle] = useState("");
+  const uploadBusyRef = useRef(false);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState(0);
+  const [downloadProgressTitle, setDownloadProgressTitle] = useState("");
+  const downloadBusyRef = useRef(false);
   const [uploadConflictOpen, setUploadConflictOpen] = useState(false);
   const [pendingUploadPlan, setPendingUploadPlan] = useState<UploadPlanItem[]>([]);
 
@@ -466,21 +479,158 @@ export function StoragePanel() {
     }
   };
 
-  const submitUploadPlan = async (plan: UploadPlanItem[]) => {
+  useEffect(() => {
+    uploadBusyRef.current = uploadBusy;
+  }, [uploadBusy]);
+
+  useEffect(() => {
+    downloadBusyRef.current = downloadBusy;
+  }, [downloadBusy]);
+
+  useEffect(() => {
+    if (!tauri) return;
+    let unlisten: (() => void) | undefined;
+    void listen<OperationProgressPayload>("storage-download-progress", (event) => {
+      if (!downloadBusyRef.current) return;
+      const ev = event.payload;
+      setDownloadProgress(storageDownloadUiPercent(ev));
+      const name = ev.fileName ?? "";
+      setDownloadProgressTitle(
+        tr(`Скачивание: ${name}`, `Downloading: ${name}`),
+      );
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [tauri, tr]);
+
+  useEffect(() => {
+    if (!tauri) return;
+    let unlisten: (() => void) | undefined;
+    void listen<OperationProgressPayload>("storage-upload-progress", (event) => {
+      if (!uploadBusyRef.current) return;
+      const ev = event.payload;
+      setUploadProgress(storageUploadUiPercent(ev));
+      const phaseLabel =
+        ev.phase === "hash"
+          ? tr("Хеширование", "Hashing")
+          : ev.phase === "upload"
+            ? tr("Отправка", "Uploading")
+            : ev.phase === "complete"
+              ? tr("Готово", "Complete")
+              : ev.phase;
+      const idx = (ev.fileIndex ?? 0) + 1;
+      const count = ev.fileCount ?? 1;
+      const name = ev.fileName ?? "";
+      setUploadProgressTitle(
+        tr(
+          `Файл ${idx} из ${count}: ${name} — ${phaseLabel}`,
+          `File ${idx} of ${count}: ${name} — ${phaseLabel}`,
+        ),
+      );
+      if (ev.detail) setUploadProgressDetail(ev.detail);
+      else if (ev.sent != null && ev.total != null && ev.total > 0) {
+        setUploadProgressDetail(`${ev.sent} / ${ev.total} B`);
+      } else {
+        setUploadProgressDetail(null);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [tauri, tr]);
+
+  const submitUploadPlan = useCallback(async (plan: UploadPlanItem[]) => {
     if (plan.length === 0) return;
     setUploadBusy(true);
+    setUploadProgress(0);
+    setUploadProgressDetail(null);
+    setUploadProgressTitle(tr("Подготовка загрузки…", "Preparing upload…"));
     setErr(null);
     try {
-      for (const item of plan) {
-        await invoke("control_api_storage_upload_file", { remotePath: item.remote, localFile: item.local });
-      }
+      await invoke("control_api_storage_upload_batch", {
+        items: plan.map((item) => ({ remotePath: item.remote, localFile: item.local })),
+      });
+      setUploadProgress(100);
       await refresh();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setUploadBusy(false);
+      setTimeout(() => {
+        setUploadProgress(0);
+        setUploadProgressDetail(null);
+        setUploadProgressTitle("");
+      }, 800);
     }
-  };
+  }, [refresh, tr]);
+
+  const buildUploadPlan = useCallback(
+    (locals: string[]): UploadPlanItem[] | null => {
+      const existing = new Set(list?.entries.map((e) => e.path) ?? []);
+      const plan: UploadPlanItem[] = locals.map((local) => {
+        const name = local.split(/[/\\]/).pop() ?? "file.bin";
+        const remote = path ? `${path}/${name}` : name;
+        return { local, remote, name, exists: existing.has(remote) };
+      });
+      const duplicateRemotes = new Set<string>();
+      const seen = new Set<string>();
+      for (const item of plan) {
+        if (seen.has(item.remote)) duplicateRemotes.add(item.remote);
+        seen.add(item.remote);
+      }
+      if (duplicateRemotes.size > 0) {
+        setErr(
+          tr(
+            `Выбраны файлы с одинаковыми именами: ${Array.from(duplicateRemotes).join(", ")}`,
+            `Selected files contain duplicate names: ${Array.from(duplicateRemotes).join(", ")}`,
+          ),
+        );
+        return null;
+      }
+      return plan;
+    },
+    [list, path, tr],
+  );
+
+  const startUploadFromLocalPaths = useCallback(
+    async (locals: string[]) => {
+      if (locals.length === 0) return;
+      const files = await invoke<string[]>("filter_local_files", { paths: locals });
+      if (files.length === 0) {
+        setErr(t("storage.dropFoldersSkipped"));
+        return;
+      }
+      const plan = buildUploadPlan(files);
+      if (!plan) return;
+      const conflicts = plan.filter((item) => item.exists);
+      if (conflicts.length > 0) {
+        setPendingUploadPlan(plan);
+        setUploadConflictOpen(true);
+        return;
+      }
+      await submitUploadPlan(plan);
+    },
+    [buildUploadPlan, submitUploadPlan, t],
+  );
+
+  const dropZoneRef = useRef<HTMLDivElement>(null);
+  const onDropFiles = useCallback(
+    (paths: string[]) => {
+      void startUploadFromLocalPaths(paths);
+    },
+    [startUploadFromLocalPaths],
+  );
+  const dragOver = useStorageFileDrop({
+    enabled: tauri && storageView === "files",
+    dropZoneRef,
+    onDropFiles,
+    uploadBusy,
+  });
 
   const onUpload = async () => {
     if (!tauri) {
@@ -489,34 +639,7 @@ export function StoragePanel() {
     }
     const locals = await invoke<string[] | null>("pick_files_for_storage_upload");
     if (!locals || locals.length === 0) return;
-    const existing = new Set(list?.entries.map((e) => e.path) ?? []);
-    const plan: UploadPlanItem[] = locals.map((local) => {
-      const name = local.split(/[/\\]/).pop() ?? "file.bin";
-      const remote = path ? `${path}/${name}` : name;
-      return { local, remote, name, exists: existing.has(remote) };
-    });
-    const duplicateRemotes = new Set<string>();
-    const seen = new Set<string>();
-    for (const item of plan) {
-      if (seen.has(item.remote)) duplicateRemotes.add(item.remote);
-      seen.add(item.remote);
-    }
-    if (duplicateRemotes.size > 0) {
-      setErr(
-        tr(
-          `Выбраны файлы с одинаковыми именами: ${Array.from(duplicateRemotes).join(", ")}`,
-          `Selected files contain duplicate names: ${Array.from(duplicateRemotes).join(", ")}`,
-        ),
-      );
-      return;
-    }
-    const conflicts = plan.filter((item) => item.exists);
-    if (conflicts.length > 0) {
-      setPendingUploadPlan(plan);
-      setUploadConflictOpen(true);
-      return;
-    }
-    await submitUploadPlan(plan);
+    await startUploadFromLocalPaths(locals);
   };
 
   const onDownload = async () => {
@@ -529,11 +652,24 @@ export function StoragePanel() {
       suggested: selected.name,
     });
     if (!save) return;
+    setDownloadBusy(true);
+    setDownloadProgress(0);
+    setDownloadProgressTitle(tr("Скачивание…", "Downloading…"));
     setErr(null);
     try {
-      await invoke("control_api_storage_download_file", { remotePath: selected.path, localPath: save });
+      await invoke("control_api_storage_download_with_progress", {
+        remotePath: selected.path,
+        localPath: save,
+      });
+      setDownloadProgress(100);
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDownloadBusy(false);
+      setTimeout(() => {
+        setDownloadProgress(0);
+        setDownloadProgressTitle("");
+      }, 800);
     }
   };
 
@@ -1341,7 +1477,20 @@ export function StoragePanel() {
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto rounded border border-border-subtle">
+      <div
+        ref={dropZoneRef}
+        data-storage-drop-zone
+        className={`relative min-h-0 flex-1 overflow-auto rounded border ${
+          dragOver ? "border-amber-500/60 bg-amber-950/15" : "border-border-subtle"
+        }`}
+      >
+        {dragOver ? (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-amber-950/25">
+            <p className="rounded border border-amber-600/40 bg-black/60 px-4 py-2 text-xs text-amber-100/90">
+              {t("storage.dropOverlay").replace("{path}", path || "")}
+            </p>
+          </div>
+        ) : null}
         {loading && !list ? (
           <p className="p-4 text-xs text-slate-500">…</p>
         ) : list && list.entries.length === 0 ? (
@@ -1396,6 +1545,25 @@ export function StoragePanel() {
       <p className="text-[10px] text-slate-500">{t("storage.hint")}</p>
       </>
       ) : null}
+      <OperationProgressOverlay
+        open={uploadBusy}
+        title={uploadProgressTitle || t("storage.uploadProgressTitle")}
+        percent={uploadProgress}
+        detail={uploadProgressDetail}
+        cancelLabel={t("storage.uploadProgressCancel")}
+        onCancel={() => void invoke("storage_upload_cancel")}
+      />
+      <OperationProgressOverlay
+        open={downloadBusy}
+        title={downloadProgressTitle || t("storage.downloadProgressTitle")}
+        percent={downloadProgress}
+      />
+      <OperationProgressOverlay
+        open={extractBusy}
+        title={t("storage.extractProgressTitle")}
+        percent={0}
+        indeterminate
+      />
     </div>
   );
 }

@@ -89,6 +89,18 @@
             type="button"
             class="tab"
             role="tab"
+            id="tab-vpn-client"
+            aria-selected="false"
+            tabindex="-1"
+            aria-controls="panel-vpn-client"
+            data-i18n="tab.vpnClient"
+          >
+            VPN Client
+          </button>
+          <button
+            type="button"
+            class="tab"
+            role="tab"
             id="tab-projects"
             aria-selected="false"
             tabindex="-1"
@@ -462,6 +474,7 @@
               <p class="muted" data-i18n="inbounds.hint">
                 Managed proxy sessions (gRPC tunnel + optional public sing-box ingress). Use -1 for unlimited traffic fields and no calendar expiry when “Never expires” is checked.
               </p>
+              <p id="inbounds-bootstrap-warn" class="muted danger-text" hidden></p>
               <div class="row actions">
                 <button type="button" id="inbounds-refresh" class="ghost" data-i18n="inbounds.refresh">
                   Refresh
@@ -485,12 +498,76 @@
                         Clients
                       </th>
                       <th data-i18n="inbounds.colExpires">Expires</th>
+                      <th data-i18n="inbounds.colActive">Active time</th>
                       <th data-i18n="inbounds.colTraffic">Traffic</th>
                       <th data-i18n="inbounds.colRevoked">Revoked</th>
                       <th data-i18n="inbounds.colMenu">Menu</th>
                     </tr>
                   </thead>
                   <tbody id="inbounds-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+
+          <div
+            class="tab-panel"
+            id="panel-vpn-client"
+            role="tabpanel"
+            aria-labelledby="tab-vpn-client"
+            hidden
+          >
+            <section id="vpn-client-section" class="panel-block">
+              <h2 data-i18n="vpnClient.heading">VPN Client releases</h2>
+              <p class="muted" data-i18n="vpnClient.hint">
+                Publish PirateVPN UI artifacts for mandatory OTA updates. Build locally with
+                <code>make dist-vpn-ui-all</code>, then upload per platform/arch.
+              </p>
+              <div class="row actions">
+                <label for="vpn-client-min-version" data-i18n="vpnClient.minVersion">Min version</label>
+                <input id="vpn-client-min-version" type="text" autocomplete="off" placeholder="0.2.0" />
+                <button type="button" id="vpn-client-apply-min" class="primary" data-i18n="vpnClient.applyMin">
+                  Apply
+                </button>
+                <button type="button" id="vpn-client-refresh" class="ghost" data-i18n="vpnClient.refresh">
+                  Refresh
+                </button>
+              </div>
+              <div class="row actions">
+                <label for="vpn-client-version" data-i18n="vpnClient.version">Version</label>
+                <input id="vpn-client-version" type="text" autocomplete="off" placeholder="0.2.0" />
+                <label for="vpn-client-platform" data-i18n="vpnClient.platform">Platform</label>
+                <select id="vpn-client-platform">
+                  <option value="macos">macOS</option>
+                  <option value="linux">Linux</option>
+                  <option value="windows">Windows</option>
+                </select>
+                <label for="vpn-client-arch" data-i18n="vpnClient.arch">Arch</label>
+                <select id="vpn-client-arch">
+                  <option value="amd64">amd64</option>
+                  <option value="arm64">arm64</option>
+                </select>
+                <input id="vpn-client-file" type="file" accept=".tgz,.tar.gz,.dmg,.zip" />
+                <button type="button" id="vpn-client-upload" class="primary" data-i18n="vpnClient.upload">
+                  Upload
+                </button>
+              </div>
+              <p id="vpn-client-upload-progress" class="muted" hidden></p>
+              <p id="vpn-client-error" class="muted danger-text" hidden></p>
+              <div class="grpc-sessions-scroll">
+                <table class="proj-table" aria-label="VPN client releases">
+                  <thead>
+                    <tr>
+                      <th data-i18n="vpnClient.colVersion">Version</th>
+                      <th data-i18n="vpnClient.colPlatform">Platform</th>
+                      <th data-i18n="vpnClient.colArch">Arch</th>
+                      <th data-i18n="vpnClient.colKind">Kind</th>
+                      <th data-i18n="vpnClient.colSize">Size</th>
+                      <th data-i18n="vpnClient.colStatus">Status</th>
+                      <th data-i18n="vpnClient.colActions">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="vpn-client-tbody"></tbody>
                 </table>
               </div>
             </section>
@@ -1077,6 +1154,15 @@
                 data-i18n-title="inbounds.presetExtremHint"
               >
                 EXTREM
+              </button>
+              <button
+                type="button"
+                class="ghost inbounds-chips-btn inbounds-connection-preset"
+                data-preset="stealth-rf"
+                data-i18n="inbounds.presetStealthRf"
+                data-i18n-title="inbounds.presetStealthRfHint"
+              >
+                Stealth RF
               </button>
             </div>
           </div>

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.pirate.board</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/pirate/run-board.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PIRATE_BOARD_HOME</key>
+    <string>__PIRATE_BOARD_HOME__</string>
+    <key>PIRATE_SINGBOX_PATH</key>
+    <string>__PIRATE_SINGBOX_PATH__</string>
+    <key>PIRATE_BOARD_SETTINGS</key>
+    <string>__PIRATE_BOARD_SETTINGS__</string>
+    <key>PIRATE_BOARD_URL</key>
+    <string>__PIRATE_BOARD_URL__</string>
+    <key>PIRATE_BIN</key>
+    <string>__PIRATE_BIN__</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/var/log/pirate/board.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/pirate/board.err</string>
+</dict>
+</plist>

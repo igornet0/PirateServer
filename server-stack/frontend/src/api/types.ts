@@ -435,6 +435,13 @@ export interface ProxySessionsPage {
   items: ProxySessionRow[];
 }
 
+export interface IngressReloadStatus {
+  ok: boolean;
+  skipped?: boolean;
+  message?: string | null;
+  ports?: number[];
+}
+
 export interface CreateProxySessionResponse {
   session_id: string;
   session_token: string;
@@ -444,14 +451,60 @@ export interface CreateProxySessionResponse {
   subscription_url?: string | null;
   /** Public URL for `GET` pirate-bootstrap JSON (needs `DEPLOY_SUBSCRIPTION_PUBLIC_HOST` and `DEPLOY_GRPC_PUBLIC_URL`). */
   pirate_bootstrap_url?: string | null;
+  /** Short bootstrap URL (`https://bootstrap-host/{public_id}`). */
+  bootstrap_url?: string | null;
+  /** Stealth catalog URL (`https://traffic-host/catalog/{slug}/{item_base}`). */
+  catalog_url?: string | null;
+  public_id?: string | null;
+  catalog_slug?: string | null;
+  catalog_item_base?: string | null;
+  /** Ready-to-run `pirate board` command (session token placeholder). */
+  pirate_board_cmd?: string | null;
+  /** Compact `pirate-vpn-auth` bundle for `pirate-vpn auth`. */
+  auth_vpn_bundle?: Record<string, unknown> | null;
+  /** Ready-to-run `pirate-vpn auth '…'` command. */
+  auth_vpn_cmd?: string | null;
+  /** sing-box reload after create (when ingress enabled). */
+  ingress_reload?: IngressReloadStatus | null;
 }
 
 export interface BootstrapHintsView {
   grpc_public_url: string | null;
+  control_api_public_url?: string | null;
+  bootstrap_public_host?: string | null;
+  traffic_public_host?: string | null;
 }
 
 export interface RevokeProxySessionResponse {
   revoked: number;
+  ingress_reload?: IngressReloadStatus | null;
+}
+
+export interface VpnClientReleaseRow {
+  id: number;
+  version: string;
+  platform: string;
+  arch: string;
+  artifact_kind: string;
+  storage_path: string;
+  sha256: string;
+  size_bytes: number;
+  notes?: string | null;
+  published: boolean;
+  published_at_unix_ms?: number | null;
+  created_at_unix_ms: number;
+  download_url?: string | null;
+}
+
+export interface VpnClientReleasesListView {
+  min_version: string;
+  min_version_updated_at_unix_ms: number;
+  releases: VpnClientReleaseRow[];
+}
+
+export interface VpnClientUploadSessionCreateResponse {
+  upload_id: string;
+  chunk_bytes: number;
 }
 
 export class ApiRequestError extends Error {

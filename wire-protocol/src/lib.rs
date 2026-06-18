@@ -9,6 +9,7 @@ mod uri;
 mod vless;
 mod vmess;
 mod quic_dataplane;
+mod udp_relay;
 
 pub use client::wire_tunnel_first_chunk;
 pub use params::{WireError, WireMode, WireParams};
@@ -29,4 +30,8 @@ pub use quic_dataplane::{
     decode_ack, encode_ack, StreamInitFrame, QuicDataPlaneError, AckError, ADDR_DOMAIN, ADDR_IPV4,
     ADDR_IPV6, CMD_CONNECT, CMD_HEALTH_CHECK, CMD_UDP_ASSOCIATE, FRAME_VERSION, MAGIC, ACK_OK,
     ACK_ERR,
+};
+pub use udp_relay::{
+    build_socks5_udp_header, decode_datagram, encode_datagram, parse_socks5_udp_header,
+    DEFAULT_MAX_DATAGRAM, UdpRelayError,
 };

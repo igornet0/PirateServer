@@ -5,6 +5,7 @@ use deploy_client::apply_generated_files;
 use deploy_core::cmd_template::resolve_cmd_template;
 use deploy_core::pirate_project::PirateManifest;
 use deploy_core::process_manager;
+use deploy_core::DEFAULT_MANIFEST_CMD_TIMEOUT;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -111,9 +112,12 @@ fn vec_tail_join(v: &[String]) -> String {
 
 struct State {
     project_root: PathBuf,
-    child: Child,
+    manifest: PirateManifest,
+    child: Option<Child>,
     compose_started: bool,
     reader_joins: Vec<JoinHandle<()>>,
+    stop_cmd: String,
+    session_active: bool,
 }
 
 fn join_reader_joins(joins: Vec<JoinHandle<()>>) {
@@ -262,6 +266,51 @@ fn kill_child_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn kill_optional_child_tree(child: &mut Option<Child>) {
+    if let Some(ref mut c) = child {
+        kill_child_tree(c);
+    }
+    *child = None;
+}
+
+fn start_exit_error(
+    stderr: &str,
+    stdout: &str,
+    m: &PirateManifest,
+    compose_started: bool,
+    p: &Path,
+) -> String {
+    if compose_started {
+        docker_compose_down(&p.to_path_buf());
+    }
+    let tail = format!(
+        "{}{}",
+        if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" stderr: {}", stderr.trim())
+        },
+        if stdout.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" stdout: {}", stdout.trim())
+        }
+    );
+    let mut msg = format!(
+        "процесс запуска сразу завершился — проверьте [start].cmd и зависимости (npm install).{tail}"
+    );
+    if stderr.contains("EADDRINUSE")
+        || stderr.contains("address already in use")
+        || stderr.contains("уже используется")
+    {
+        let port = manifest_listen_port(m);
+        msg.push_str(&format!(
+            " Порт {port} занят — остановите предыдущий процесс или измените [health].port и [proxy].port в pirate.toml (приложение должно слушать process.env.PORT)."
+        ));
+    }
+    msg
+}
+
 /// Regenerate sidecars, optionally start Docker services, then run `[start].cmd` in the background.
 ///
 /// `on_log` is invoked from background threads for each stdout/stderr line (keeps pipes drained).
@@ -278,12 +327,17 @@ pub fn start_local_dev_stack(
     }
 
     {
-        let mut g = GLOBAL.lock();
-        if let Some(mut st) = g.take() {
-            if st.child.try_wait().ok().flatten().is_none() {
-                *g = Some(st);
-                return Err("локальный запуск уже активен — сначала нажмите «Остановить»".into());
+        let g = GLOBAL.lock();
+        if let Some(st) = g.as_ref() {
+            if st.session_active {
+                return Err(
+                    "локальный запуск уже активен — сначала нажмите «Остановить»".into(),
+                );
             }
+        }
+        drop(g);
+        let mut g = GLOBAL.lock();
+        if let Some(st) = g.take() {
             if st.compose_started {
                 docker_compose_down(&st.project_root);
             }
@@ -309,6 +363,7 @@ pub fn start_local_dev_stack(
         }
     }
     let start_cmd = resolve_cmd_template(m.start.cmd.trim(), cmd_vars.as_ref())?;
+    let stop_cmd = resolve_cmd_template(m.stop.cmd.trim(), cmd_vars.as_ref())?;
     let compose_path = p.join("docker-compose.pirate.yml");
     let mut compose_started = false;
 
@@ -362,48 +417,42 @@ pub fn start_local_dev_stack(
     }
 
     std::thread::sleep(Duration::from_millis(500));
-    if child.try_wait().ok().flatten().is_some() {
+    if let Some(status) = child.try_wait().ok().flatten() {
         join_reader_joins(reader_joins);
         let _ = child.wait();
         let stderr = vec_tail_join(&tail_stderr.lock());
         let stdout = vec_tail_join(&tail_stdout.lock());
-        if compose_started {
-            docker_compose_down(&p);
+        if status.success() && !stop_cmd.is_empty() {
+            let mut g = GLOBAL.lock();
+            *g = Some(State {
+                project_root: p,
+                manifest: m,
+                child: None,
+                compose_started,
+                reader_joins: Vec::new(),
+                stop_cmd,
+                session_active: true,
+            });
+            return Ok(());
         }
-        let tail = format!(
-            "{}{}",
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" stderr: {}", stderr.trim())
-            },
-            if stdout.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" stdout: {}", stdout.trim())
-            }
-        );
-        let mut msg = format!(
-            "процесс запуска сразу завершился — проверьте [start].cmd и зависимости (npm install).{tail}"
-        );
-        if stderr.contains("EADDRINUSE")
-            || stderr.contains("address already in use")
-            || stderr.contains("уже используется")
-        {
-            let port = manifest_listen_port(&m);
-            msg.push_str(&format!(
-                " Порт {port} занят — остановите предыдущий процесс или измените [health].port и [proxy].port в pirate.toml (приложение должно слушать process.env.PORT)."
-            ));
-        }
-        return Err(msg);
+        return Err(start_exit_error(
+            &stderr,
+            &stdout,
+            &m,
+            compose_started,
+            &p,
+        ));
     }
 
     let mut g = GLOBAL.lock();
     *g = Some(State {
         project_root: p,
-        child,
+        manifest: m,
+        child: Some(child),
         compose_started,
         reader_joins,
+        stop_cmd,
+        session_active: true,
     });
     Ok(())
 }
@@ -413,7 +462,15 @@ pub fn stop_local_dev_stack() -> Result<(), String> {
     let Some(mut st) = g.take() else {
         return Err("локальный запуск не активен".into());
     };
-    kill_child_tree(&mut st.child);
+    if !st.stop_cmd.is_empty() {
+        process_manager::run_manifest_cmd(
+            &st.project_root,
+            &st.manifest,
+            &st.stop_cmd,
+            DEFAULT_MANIFEST_CMD_TIMEOUT,
+        )?;
+    }
+    kill_optional_child_tree(&mut st.child);
     join_reader_joins(st.reader_joins);
     if st.compose_started {
         docker_compose_down(&st.project_root);
@@ -430,24 +487,44 @@ pub fn local_dev_status() -> LocalDevStatus {
         };
     };
 
-    match st.child.try_wait() {
-        Ok(None) | Err(_) => {
-            let path = st.project_root.display().to_string();
-            *g = Some(st);
-            LocalDevStatus {
-                running: true,
-                path: Some(path),
+    if !st.session_active {
+        join_reader_joins(st.reader_joins);
+        if st.compose_started {
+            docker_compose_down(&st.project_root);
+        }
+        return LocalDevStatus {
+            running: false,
+            path: None,
+        };
+    }
+
+    if let Some(ref mut child) = st.child {
+        match child.try_wait() {
+            Ok(None) | Err(_) => {
+                let path = st.project_root.display().to_string();
+                *g = Some(st);
+                return LocalDevStatus {
+                    running: true,
+                    path: Some(path),
+                };
+            }
+            Ok(Some(_)) => {
+                join_reader_joins(st.reader_joins);
+                if st.compose_started {
+                    docker_compose_down(&st.project_root);
+                }
+                return LocalDevStatus {
+                    running: false,
+                    path: None,
+                };
             }
         }
-        Ok(Some(_)) => {
-            join_reader_joins(st.reader_joins);
-            if st.compose_started {
-                docker_compose_down(&st.project_root);
-            }
-            LocalDevStatus {
-                running: false,
-                path: None,
-            }
-        }
+    }
+
+    let path = st.project_root.display().to_string();
+    *g = Some(st);
+    LocalDevStatus {
+        running: true,
+        path: Some(path),
     }
 }

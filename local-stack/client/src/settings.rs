@@ -4,7 +4,7 @@
 
 use crate::config::settings_path;
 pub use crate::default_rules::DefaultRulesPaths;
-use crate::default_rules::{compile_default_rules, CompiledDefaultRules};
+use crate::default_rules::{compile_settings_rules, CompiledDefaultRules};
 use once_cell::sync::OnceCell;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,98 @@ pub struct GlobalSettings {
     /// `merged` | `bundles` | `board` — see [`TrafficRuleSource`].
     #[serde(default)]
     pub traffic_rule_source: String,
+    /// When true (default), remote gRPC endpoints must use `https://`; loopback `http://` is allowed for dev.
+    #[serde(default = "default_true")]
+    pub strict_tls: bool,
+    /// `singbox` (default) | `connect` | `system` — mirrors `pirate-vpn board --mode`.
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    /// In `system` / `singbox` mode, bypass/direct paths are disabled and traffic stays in the tunnel (fail-closed).
+    #[serde(default = "default_true")]
+    pub fail_closed: bool,
+    /// Optional path to sing-box binary; else `PIRATE_SINGBOX_PATH`, bundled, or `PATH`.
+    #[serde(default)]
+    pub singbox_binary: Option<String>,
+    /// TUN MTU for sing-box inbound (default 1400).
+    #[serde(default)]
+    pub singbox_tun_mtu: Option<u16>,
+    /// Built-in bypass rule groups (`developer`, `ai`, …) and custom typed rules.
+    #[serde(default)]
+    pub bypass_groups: crate::bypass_groups::BypassGroupsSettings,
+    /// When true (default), non-DNS UDP is relayed via SOCKS5 → gRPC UDP ProxyTunnel.
+    #[serde(default = "default_true")]
+    pub udp_relay_enabled: bool,
+    /// `full` (default) | `allowlist` — restrict UDP to `@voip-discord` domains when allowlist.
+    #[serde(default = "default_udp_relay_mode")]
+    pub udp_relay_mode: String,
+    /// Local SOCKS5 UDP relay TCP port (default 3130).
+    #[serde(default)]
+    pub udp_relay_port: Option<u16>,
+}
+
+fn default_udp_relay_mode() -> String {
+    "full".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoAllowlistSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_probe_interval_sec")]
+    pub probe_interval_sec: u64,
+    #[serde(default = "default_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    #[serde(default = "default_rtt_margin_ratio")]
+    pub rtt_margin_ratio: f64,
+    #[serde(default = "default_min_observations")]
+    pub min_observations: u32,
+    #[serde(default = "default_allowed_ports")]
+    pub allowed_ports: Vec<u16>,
+    #[serde(default = "default_cache_ttl_sec")]
+    pub cache_ttl_sec: u64,
+    #[serde(default = "default_suggest_cooldown_sec")]
+    pub suggest_cooldown_sec: u64,
+}
+
+fn default_probe_interval_sec() -> u64 {
+    300
+}
+fn default_probe_timeout_ms() -> u64 {
+    2000
+}
+fn default_rtt_margin_ratio() -> f64 {
+    1.3
+}
+fn default_min_observations() -> u32 {
+    3
+}
+fn default_allowed_ports() -> Vec<u16> {
+    vec![443, 80]
+}
+fn default_cache_ttl_sec() -> u64 {
+    900
+}
+fn default_suggest_cooldown_sec() -> u64 {
+    3600
+}
+
+impl Default for AutoAllowlistSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            probe_interval_sec: default_probe_interval_sec(),
+            probe_timeout_ms: default_probe_timeout_ms(),
+            rtt_margin_ratio: default_rtt_margin_ratio(),
+            min_observations: default_min_observations(),
+            allowed_ports: default_allowed_ports(),
+            cache_ttl_sec: default_cache_ttl_sec(),
+            suggest_cooldown_sec: default_suggest_cooldown_sec(),
+        }
+    }
+}
+
+fn default_proxy_mode() -> String {
+    "singbox".to_string()
 }
 
 /// Where host-rule lists are taken from: JSON bundles, inline board lists, or both (legacy).
@@ -89,6 +181,31 @@ pub struct BoardConfig {
     /// Opaque session token from server `CreateConnection` (optional).
     #[serde(default)]
     pub session_token: Option<String>,
+    /// Proxy session id from bootstrap (`GetStats`, admin export).
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Unix ms from bootstrap `expires_at_unix_ms` (local preflight only).
+    #[serde(default)]
+    pub session_expires_at_ms: Option<i64>,
+    /// Bootstrap policy: invitation has no calendar expiry.
+    #[serde(default)]
+    pub session_never_expires: bool,
+    /// Bootstrap policy: duration enforced by active time, not calendar `expires_at`.
+    #[serde(default)]
+    pub session_limit_by_active_time: bool,
+    /// Active-time budget in seconds from bootstrap `policy.max_session_duration_sec` (>0).
+    #[serde(default)]
+    pub session_active_time_budget_sec: Option<i64>,
+    /// Persisted active time used (ms), synced from bootstrap `active_ms` and local VPN sessions.
+    #[serde(default)]
+    pub session_active_time_used_ms: Option<i64>,
+    /// Traffic limits from bootstrap policy (`-1` / missing = unlimited).
+    #[serde(default)]
+    pub session_traffic_total_bytes_limit: Option<i64>,
+    #[serde(default)]
+    pub session_traffic_in_bytes_limit: Option<i64>,
+    #[serde(default)]
+    pub session_traffic_out_bytes_limit: Option<i64>,
     #[serde(default)]
     pub max_concurrent_tunnels: Option<usize>,
     /// Server-side tunnel admission priority (higher = scheduled first when at concurrency limit). Default 0.
@@ -110,7 +227,7 @@ pub struct BoardConfig {
     pub tls_profile: Option<String>,
     #[serde(default)]
     pub experimental_http3: bool,
-    /// `quic` | `tcp` | `auto` — proxy data-plane transport (`auto` tries QUIC then gRPC+TCP relay).
+    /// `quic` | `tcp` | `auto` — proxy data-plane transport (`auto` uses QUIC only when `quic_tls_cert_sha256` or `quic_tls_insecure` is set).
     #[serde(default)]
     pub transport_mode: Option<String>,
     /// Override QUIC UDP port when server omits it (default 7844).
@@ -119,12 +236,34 @@ pub struct BoardConfig {
     /// Optional pinned TLS certificate SHA-256 (hex) for QUIC (rustls).
     #[serde(default)]
     pub quic_tls_cert_sha256: Option<String>,
-    /// Accept any server certificate for QUIC (default true for self-signed server certs).
-    #[serde(default = "default_true")]
+    /// Accept any server certificate for QUIC (default false; use cert pinning or proper CA chain).
+    #[serde(default)]
     pub quic_tls_insecure: bool,
     /// HTTP/2 keep-alive interval for gRPC channel (seconds); `None` uses transport defaults.
     #[serde(default)]
     pub grpc_keep_alive_interval_secs: Option<u64>,
+    /// Stealth traffic host base (`https://shop.ex.ru`) from bootstrap JSON.
+    #[serde(default)]
+    pub traffic_base: Option<String>,
+    /// Fixed catalog slug from bootstrap; rotated per channel when `catalog_rotate` is true.
+    #[serde(default)]
+    pub catalog_name: Option<String>,
+    /// Base segment for catalog item_id (client appends random suffix per channel).
+    #[serde(default)]
+    pub catalog_item_base: Option<String>,
+    /// When true (default), pick a new catalog slug for each gRPC channel shard.
+    #[serde(default = "default_catalog_rotate")]
+    pub catalog_rotate: Option<bool>,
+    /// When set (e.g. 50051), gRPC uses direct TLS port and skips `/catalog/…` path on :443.
+    #[serde(default)]
+    pub grpc_direct_tls_port: Option<u16>,
+    /// Resolved IPv4/IPv6 for sing-box direct route when gRPC stays on hostname (catalog stealth).
+    #[serde(default)]
+    pub grpc_bypass_ip: Option<String>,
+}
+
+fn default_catalog_rotate() -> Option<bool> {
+    Some(true)
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -254,12 +393,21 @@ pub fn load_settings_from_path(path: &Path) -> Result<SettingsFile, Box<dyn std:
     Ok(s)
 }
 
+pub fn save_settings_to_path(path: &Path, file: &SettingsFile) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(file)?;
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
 fn compile_rules_for_path(
     path: &Path,
     data: &SettingsFile,
 ) -> Result<Option<CompiledDefaultRules>, String> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    compile_default_rules(&data.global.default_rules, parent)
+    compile_settings_rules(&data.global.default_rules, &data.global.bypass_groups, parent)
 }
 
 pub fn init_global_settings(path: PathBuf) -> Result<Arc<RwLock<SettingsSnapshot>>, Box<dyn std::error::Error>> {

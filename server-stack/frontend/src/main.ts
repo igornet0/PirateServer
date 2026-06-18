@@ -17,6 +17,7 @@ import {
   refreshDatabaseFromLocale,
 } from "./views/database.js";
 import { bindInboundsTab, loadInbounds } from "./views/inbounds.js";
+import { bindVpnClientTab, loadVpnClientReleases } from "./views/vpn-client-releases.js";
 import { loadNginx, saveNginx } from "./views/nginx.js";
 
 let dashboardRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -36,6 +37,7 @@ onLocaleChange(() => {
   void loadNginx();
   refreshDatabaseFromLocale();
   void loadInbounds();
+  void loadVpnClientReleases();
 });
 
 function bootstrapDashboard(): void {
@@ -62,6 +64,9 @@ function bootstrapDashboard(): void {
   if (document.getElementById("tab-inbounds")?.getAttribute("aria-selected") === "true") {
     void loadInbounds();
   }
+  if (document.getElementById("tab-vpn-client")?.getAttribute("aria-selected") === "true") {
+    void loadVpnClientReleases();
+  }
   const ap = document.getElementById("active-project") as HTMLInputElement | null;
   if (ap) {
     try {
@@ -83,6 +88,7 @@ function bootstrapDashboard(): void {
   bindHostServerDialog();
   bindDatabaseTab();
   bindInboundsTab();
+  bindVpnClientTab();
 
   document.getElementById("btn-copy-local-client")?.addEventListener("click", async () => {
     const text = document.getElementById("local-client-json")?.textContent?.trim();

@@ -23,6 +23,25 @@ cmd = "cd .release && npm start"
 output_path = ""
 output_paths = []
 
+# Incremental deploy (when server already has a release): pack only [update].output_path(s),
+# merge unpack on server, optional carry_paths from the previous release.
+[update]
+cmd = "cd .release && npm install --omit=dev"
+output_path = ".release"
+output_paths = []
+strategy = "merge"
+carry_paths = [".env"]
+carry_overwrite = false
+
+[update.shared]
+paths = ["data"]
+link_into_release = [".release/data:data"]
+
+[stop]
+cmd = "cd .release && npm stop"
+output_path = ""
+output_paths = []
+
 # Require Node.js on the deploy host (inventory / «Сервисы»), not only inside the Docker image.
 [services.server]
 node = "latest"

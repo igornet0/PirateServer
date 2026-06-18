@@ -19,7 +19,7 @@ use deploy_core::pirate_project::PirateManifest;
 use crate::host_services_compat::{
     summarize_host_services_for_manifest, HostServicesCompatSummary,
 };
-use deploy_proto::deploy::{RemoveProjectRequest, RollbackRequest, ValidateDeployRequest};
+use deploy_proto::deploy::{RemoveProjectRequest, RollbackRequest};
 use deploy_proto::DeployServiceClient;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -73,7 +73,18 @@ where
 
     let on_event = Arc::new(Mutex::new(on_event));
 
-    let packed = pack_directory_for_deploy(&dir, &version, &project, chunk_size, &on_event).await?;
+    let packed = pack_directory_for_deploy(
+        &dir,
+        &version,
+        &project,
+        chunk_size,
+        &on_event,
+        Some(&endpoint),
+        sk.as_ref(),
+        None,
+        false,
+    )
+    .await?;
 
     if let Some(limit) = max_upload {
         if packed.artifact_bytes > limit {
@@ -694,55 +705,15 @@ pub fn analyze_network_access(
 pub fn validate_network_access_remote(
     project_dir: PathBuf,
 ) -> Result<DeployValidationReport, String> {
-    let manifest_path = project_dir.join("pirate.toml");
-    let m = PirateManifest::read_file(&manifest_path)
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let manifest_toml = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let project_id = m.project.deploy_target_project_id();
-    let client_nginx_template_sha256 = if m.proxy.has_custom_nginx_template() {
-        deploy_core::pirate_project::resolve_nginx_conf_join(&project_dir, &m)
-            .ok()
-            .and_then(|p| deploy_core::nginx_vhost_state::sha256_file(&p))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
     let endpoint =
         load_endpoint().ok_or_else(|| "no saved connection; connect first".to_string())?;
     let sk = load_signing_key_for_endpoint(&endpoint)?;
     let rt = runtime()?;
-    let report = rt.block_on(async move {
-        let mut client = DeployServiceClient::connect(endpoint.clone())
-            .await
-            .map_err(|e| format!("connect failed: {e}"))?;
-        let mut req = Request::new(ValidateDeployRequest {
-            project_id: project_id.clone(),
-            manifest_toml,
-            client_nginx_template_sha256,
-        });
-        if let Some(ref key) = sk {
-            attach_auth_metadata(&mut req, key, "ValidateDeploy", &project_id, "")
-                .map_err(|e| e.to_string())?;
-        }
-        client
-            .validate_deploy(req)
-            .await
-            .map_err(|e| format!("ValidateDeploy failed: {e}"))
-            .map(|r| r.into_inner())
-    })?;
-    Ok(DeployValidationReport {
-        allow: report.allow,
-        blockers: report.blockers,
-        warnings: report.warnings,
-        nginx_state: report.nginx_state.map(|s| deploy_client::NginxDeployStateView {
-            server_template_sha256: s.server_template_sha256,
-            applied_content_sha256: s.applied_content_sha256,
-            applied_site_path: s.applied_site_path,
-            last_applied_at_ms: s.last_applied_at_ms,
-            needs_update: s.needs_update,
-        }),
-    })
+    rt.block_on(deploy_client::validate_deploy_remote(
+        project_dir.as_path(),
+        &endpoint,
+        sk.as_ref(),
+    ))
 }
 
 #[cfg(test)]

@@ -3,15 +3,19 @@
  * Требует входа в control-api; base URL задаётся для этого сохранённого gRPC URL.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { AlertCircle, Loader2, Settings, X } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { suggestControlApiFromGrpcUrl } from "./controlApiUrl";
+import { toast } from "sonner";
+import { resolveControlApiPrefill } from "./controlApiUrl";
 import { HostServerEnvPanel } from "./serverDeployEnv/HostServerEnvPanel";
+import { normalizeHostDeployEnvContent } from "./serverDeployEnv/normalizeHostDeployEnv";
 import { parseDotEnv } from "./serverDeployEnv/parseSerialize";
 import { HostServicesPanel } from "./HostServicesPanel";
 import { useI18n } from "./i18n";
 import { CopyablePre } from "./ui/CopyablePre";
 import { ModalDialog } from "./ui/ModalDialog";
+import { OperationProgressOverlay } from "./components/OperationProgress";
 import { useControlApiSession } from "./session/ControlApiSession";
 
 const AntiDdosPanel = React.lazy(() =>
@@ -58,6 +62,41 @@ type NginxSiteRow = {
 type NginxMiniDialog =
   | { kind: "domain"; path: string; draft: string }
   | { kind: "ssl"; path: string; enable: boolean };
+
+type NginxCreateTarget = "sites-available" | "stream.d";
+
+type NginxCreateDialog = {
+  step: "edit" | "name";
+  content: string;
+  fileName: string;
+  target: NginxCreateTarget;
+};
+
+function sanitizeNginxConfigFileName(raw: string, target: NginxCreateTarget): string {
+  let name = raw.trim();
+  name = name.replace(/^\/etc\/nginx\/sites-available\//i, "");
+  name = name.replace(/^etc\/nginx\/sites-available\//i, "");
+  name = name.replace(/^\/etc\/nginx\/stream\.d\//i, "");
+  name = name.replace(/^etc\/nginx\/stream\.d\//i, "");
+  name = name.replace(/[/\\]/g, "");
+  if (!name) return "";
+  return name.endsWith(".conf") ? name : `${name}.conf`;
+}
+
+function nginxCreateTargetDir(target: NginxCreateTarget): string {
+  return target === "stream.d" ? "/etc/nginx/stream.d" : "/etc/nginx/sites-available";
+}
+
+/** stream { } snippets (gRPC TLS, ngix-stream) must not go under sites-enabled. */
+function looksLikeStreamConfig(content: string): boolean {
+  const c = content.trim();
+  if (!c) return false;
+  if (/\bproxy_timeout\b/.test(c)) return true;
+  if (/\bupstream\s+\w+/.test(c) && !/\blocation\s/.test(c) && /\bproxy_pass\s+\w+/.test(c)) {
+    return true;
+  }
+  return false;
+}
 
 type NginxSitesPayload = {
   ok: boolean;
@@ -189,6 +228,10 @@ type Props = {
   activeEndpoint: string | null;
   /** Текущий сохранённый HTTP base control-api в приложении. */
   savedControlApiBase: string;
+  /** GetStatus public control-api URL (DEPLOY_CONTROL_API_PUBLIC_URL), when gRPC is active. */
+  serverControlApiPublic?: string | null;
+  /** GetStatus direct control-api URL (DEPLOY_CONTROL_API_DIRECT_URL). */
+  serverControlApiDirect?: string | null;
   /** После успешного переименования закладки (обновить список в родителе). */
   onBookmarkRenamed?: () => void | Promise<void>;
   /** Поддерживает ли текущий server-stack UI (по server-stack-manifest), null если неизвестно. */
@@ -219,11 +262,20 @@ const NginxSiteTableRow = React.memo(function NginxSiteTableRow({
   const { language } = useI18n();
   const tr = (ru: string, en: string) => (language === "ru" ? ru : en);
   const vhost = row.entry_kind === "vhost";
+  const stream = row.entry_kind === "stream";
   const activeLabel = vhost
     ? row.active
       ? tr("да (sites-enabled)", "yes (enabled)")
       : tr("нет", "no")
-    : tr("вкл. в main", "via main");
+    : stream
+      ? row.active
+        ? tr("да (stream.d)", "yes (stream.d)")
+        : tr("нет (нет include в nginx.conf)", "no (missing include in nginx.conf)")
+      : tr("вкл. в main", "via main");
+  const domainsLabel =
+    stream && row.listen_ports.length > 0
+      ? row.listen_ports.map((p) => `:${p}`).join(", ")
+      : row.domains.join(", ");
   return (
     <tr
       className={`border-b border-white/5 hover:bg-white/[0.03] ${
@@ -268,7 +320,7 @@ const NginxSiteTableRow = React.memo(function NginxSiteTableRow({
         {row.is_ui_stack ? <span className="text-violet-300">UI</span> : "—"}
       </td>
       <td className="px-2 py-1.5 align-top break-all text-slate-400">
-        {row.domains.join(", ")}
+        {domainsLabel}
       </td>
       <td className="px-2 py-1.5 align-top">
         <div className="flex max-w-[280px] flex-wrap gap-1">
@@ -300,32 +352,36 @@ const NginxSiteTableRow = React.memo(function NginxSiteTableRow({
               {tr("Выкл.", "Disable")}
             </button>
           ) : null}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              const initial =
-                row.domains[0] && row.domains[0] !== "_" ? row.domains[0] : "";
-              onMiniDialog({ kind: "domain", path: row.path, draft: initial });
-            }}
-            className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] hover:bg-white/10"
-          >
-            {tr("Домен", "Domain")}
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              onMiniDialog({
-                kind: "ssl",
-                path: row.path,
-                enable: !row.ssl_enabled,
-              });
-            }}
-            className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] hover:bg-white/10"
-          >
-            SSL {row.ssl_enabled ? tr("off", "off") : tr("on", "on")}
-          </button>
+          {!stream ? (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const initial =
+                    row.domains[0] && row.domains[0] !== "_" ? row.domains[0] : "";
+                  onMiniDialog({ kind: "domain", path: row.path, draft: initial });
+                }}
+                className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] hover:bg-white/10"
+              >
+                {tr("Домен", "Domain")}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  onMiniDialog({
+                    kind: "ssl",
+                    path: row.path,
+                    enable: !row.ssl_enabled,
+                  });
+                }}
+                className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] hover:bg-white/10"
+              >
+                SSL {row.ssl_enabled ? tr("off", "off") : tr("on", "on")}
+              </button>
+            </>
+          ) : null}
         </div>
       </td>
     </tr>
@@ -338,6 +394,8 @@ export function ServerBookmarkSettingsModal({
   bookmark,
   activeEndpoint,
   savedControlApiBase,
+  serverControlApiPublic = null,
+  serverControlApiDirect = null,
   onBookmarkRenamed,
   hostUiBundled = null,
 }: Props) {
@@ -349,6 +407,7 @@ export function ServerBookmarkSettingsModal({
   const [listLabelBusy, setListLabelBusy] = useState(false);
   const [listLabelErr, setListLabelErr] = useState<string | null>(null);
   const [controlBase, setControlBase] = useState("");
+  const [hostEnvControlApiPublic, setHostEnvControlApiPublic] = useState<string | null>(null);
   const [user, setUser] = useState("");
   const [pass, setPass] = useState("");
   const [rememberInKeychain, setRememberInKeychain] = useState(false);
@@ -403,6 +462,10 @@ export function ServerBookmarkSettingsModal({
     updates?: { key?: string; old_value?: string | null; new_value?: string | null }[];
   } | null>(null);
   const [confirmRemoveNginx, setConfirmRemoveNginx] = useState(false);
+  const [nginxCreateDialog, setNginxCreateDialog] = useState<NginxCreateDialog | null>(null);
+  const [nginxTableFilter, setNginxTableFilter] = useState<
+    "all" | "vhost" | "stream" | "system"
+  >("all");
   const [nginxProgressOpen, setNginxProgressOpen] = useState(false);
   const [nginxProgressTitle, setNginxProgressTitle] = useState("Nginx operation");
   const [nginxProgressValue, setNginxProgressValue] = useState(0);
@@ -440,29 +503,123 @@ export function ServerBookmarkSettingsModal({
   const [haToken, setHaToken] = useState("");
   const [haOut, setHaOut] = useState<string | null>(null);
   const [haBusy, setHaBusy] = useState(false);
+  const [haUploadProgress, setHaUploadProgress] = useState(0);
+  const [haUploading, setHaUploading] = useState(false);
+  const haUploadingRef = useRef(false);
   const [haSaveBusy, setHaSaveBusy] = useState(false);
   const [haStackVersion, setHaStackVersion] = useState("");
   const restartPending = restartPendingUntil > Date.now();
+  /** One full init per modal open + bookmark; avoids re-init when prefill props change. */
+  const lastOpenInitKeyRef = useRef<string | null>(null);
+  const openInitSeqRef = useRef(0);
+
+  useEffect(() => {
+    haUploadingRef.current = haUploading;
+  }, [haUploading]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void listen<{ sent: number; total: number }>("host_agent_upload_progress", (ev) => {
+      if (!haUploadingRef.current) return;
+      const { sent, total } = ev.payload;
+      const pct = total > 0 ? Math.min(100, Math.round((100 * sent) / total)) : 0;
+      setHaUploadProgress(pct);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
 
   const sameServerAsActive = useMemo(() => {
     if (!activeEndpoint) return false;
     return normalizeGrpcUrl(bookmark.url) === normalizeGrpcUrl(activeEndpoint);
   }, [bookmark.url, activeEndpoint]);
 
-  const prefillBase = useCallback(() => {
-    if (sameServerAsActive && savedControlApiBase.trim()) {
-      return savedControlApiBase.trim();
-    }
-    return suggestControlApiFromGrpcUrl(bookmark.url) ?? "";
-  }, [sameServerAsActive, savedControlApiBase, bookmark.url]);
+  const applyServerControlApiBase = useCallback(() => {
+    const next = resolveControlApiPrefill({
+      sameServerAsActive,
+      savedBase: "",
+      hostEnvPublicUrl: hostEnvControlApiPublic,
+      serverPublicUrl: sameServerAsActive ? serverControlApiPublic : null,
+      serverDirectUrl: sameServerAsActive ? serverControlApiDirect : null,
+      grpcBookmarkUrl: bookmark.url,
+    });
+    if (next) setControlBase(next);
+  }, [
+    sameServerAsActive,
+    hostEnvControlApiPublic,
+    serverControlApiPublic,
+    serverControlApiDirect,
+    bookmark.url,
+  ]);
+
+  const resolvePrefill = useCallback(
+    (hostEnvPublic: string | null) =>
+      resolveControlApiPrefill({
+        sameServerAsActive,
+        savedBase: savedControlApiBase,
+        hostEnvPublicUrl: hostEnvPublic,
+        serverPublicUrl: sameServerAsActive ? serverControlApiPublic : null,
+        serverDirectUrl: sameServerAsActive ? serverControlApiDirect : null,
+        grpcBookmarkUrl: bookmark.url,
+      }),
+    [
+      sameServerAsActive,
+      savedControlApiBase,
+      serverControlApiPublic,
+      serverControlApiDirect,
+      bookmark.url,
+    ],
+  );
+
+  /** Lightweight async prefill: bootstrap-hints (not full host-deploy-env). */
+  const loadControlApiPublicFromHints = useCallback(
+    async (base: string): Promise<string | null> => {
+      const trimmed = base.trim();
+      if (!trimmed) return null;
+      try {
+        await ensureControlApiBase(trimmed);
+        const raw = await invoke<string>("control_api_fetch_bootstrap_hints_json");
+        const parsed = JSON.parse(raw) as { control_api_public_url?: string | null };
+        return parsed.control_api_public_url?.trim() || null;
+      } catch {
+        return null;
+      }
+    },
+    [ensureControlApiBase],
+  );
+
+  const applyHintsPrefill = useCallback(
+    async (base: string, seq: number) => {
+      if (sameServerAsActive && serverControlApiPublic?.trim()) {
+        return;
+      }
+      const url = await loadControlApiPublicFromHints(base);
+      if (seq !== openInitSeqRef.current) return;
+      if (!url) return;
+      setHostEnvControlApiPublic(url);
+      const next = resolvePrefill(url);
+      if (next) setControlBase(next);
+    },
+    [loadControlApiPublicFromHints, resolvePrefill, sameServerAsActive, serverControlApiPublic],
+  );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      lastOpenInitKeyRef.current = null;
+      return;
+    }
+    const initKey = bookmark.id;
+    if (lastOpenInitKeyRef.current === initKey) return;
+    lastOpenInitKeyRef.current = initKey;
+
     setListLabelDraft(bookmark.label);
     setListLabelErr(null);
     setTab("connect");
     setErr(null);
-    const base = prefillBase();
+    const base = resolvePrefill(null);
     setControlBase(base);
     setStatusJson(null);
     setRestartOut(null);
@@ -488,28 +645,47 @@ export function ServerBookmarkSettingsModal({
     setHaOut(null);
     setHaStackVersion("");
     setKeychainBanner(null);
+    setHostEnvControlApiPublic(null);
+
+    const seq = ++openInitSeqRef.current;
     void (async () => {
       try {
         if (sameServerAsActive) {
           const p = await invoke<string>("get_active_project");
+          if (seq !== openInitSeqRef.current) return;
           setProjectId(p?.trim() || "default");
         } else {
           setProjectId("default");
         }
       } catch {
+        if (seq !== openInitSeqRef.current) return;
         setProjectId("default");
       }
       try {
-        const cur = await invoke<string | null>("get_control_api_base");
-        const ok = await invoke<boolean>("control_api_session_active");
-        setSessionOk(
-          Boolean(ok && cur && normalizeGrpcUrl(cur) === normalizeGrpcUrl(base)),
-        );
+        const ok = await invoke<boolean>("control_api_session_active_for_base", {
+          baseUrl: base,
+        });
+        if (seq !== openInitSeqRef.current) return;
+        const sessionActive = Boolean(ok && base.trim());
+        setSessionOk(sessionActive);
+        if (sessionActive) {
+          void applyHintsPrefill(base, seq);
+        }
       } catch {
+        if (seq !== openInitSeqRef.current) return;
         setSessionOk(false);
       }
     })();
-  }, [open, prefillBase, sameServerAsActive, bookmark.label, bookmark.host_agent_base_url, bookmark.host_agent_token]);
+  }, [
+    open,
+    bookmark.id,
+    bookmark.label,
+    bookmark.host_agent_base_url,
+    bookmark.host_agent_token,
+    sameServerAsActive,
+    resolvePrefill,
+    applyHintsPrefill,
+  ]);
 
   const saveListLabel = async () => {
     const label = listLabelDraft.trim();
@@ -632,12 +808,15 @@ export function ServerBookmarkSettingsModal({
       return;
     }
     setHaBusy(true);
+    setHaUploading(true);
+    setHaUploadProgress(0);
     setHaOut(null);
     setErr(null);
     try {
       const path = await invoke<string | null>("pick_server_stack_tar_gz");
       if (!path) {
         setHaBusy(false);
+        setHaUploading(false);
         return;
       }
       const j = await invoke<string>("host_agent_upload_server_stack_cmd", {
@@ -647,10 +826,13 @@ export function ServerBookmarkSettingsModal({
         version: ver,
       });
       setHaOut(j);
+      setHaUploadProgress(100);
     } catch (e) {
       setErr(String(e));
     } finally {
       setHaBusy(false);
+      setHaUploading(false);
+      setTimeout(() => setHaUploadProgress(0), 800);
     }
   };
 
@@ -770,6 +952,8 @@ export function ServerBookmarkSettingsModal({
       setUser("");
       setSessionOk(true);
       setKeychainBanner(keychainWarn);
+      const seq = openInitSeqRef.current;
+      void applyHintsPrefill(baseTrim, seq);
       await loadProjectsHint();
     } catch (e) {
       setSessionOk(false);
@@ -869,8 +1053,25 @@ export function ServerBookmarkSettingsModal({
     setHostRestartHint(null);
     try {
       await ensureControlApiBase(controlBase.trim());
+      const normalized = normalizeHostDeployEnvContent(hostEnvText);
+      if (normalized.fixes.length > 0) {
+        setHostEnvText(normalized.content);
+        toast.message(
+          tr(
+            `Исправлены переменные окружения: ${normalized.fixes.join("; ")}`,
+            `Environment variables corrected: ${normalized.fixes.join("; ")}`,
+          ),
+        );
+      } else if (normalized.warnings.length > 0) {
+        toast.message(
+          tr(
+            `Замечания по окружению: ${normalized.warnings.join("; ")}`,
+            `Environment notes: ${normalized.warnings.join("; ")}`,
+          ),
+        );
+      }
       const raw = await invoke<string>("control_api_put_host_deploy_env", {
-        content: hostEnvText,
+        content: normalized.content,
       });
       let scheduled = false;
       try {
@@ -1123,6 +1324,76 @@ export function ServerBookmarkSettingsModal({
     }
   };
 
+  const saveNginxCreateDialog = useCallback(async () => {
+    if (!nginxCreateDialog || nginxCreateDialog.step !== "name") return;
+    if (!nginxStatus?.installed) {
+      setErr(
+        tr(
+          "Сначала установите nginx через ensure в разделе «Установка».",
+          "Install nginx first via ensure in the «Installation» section.",
+        ),
+      );
+      return;
+    }
+    const fileName = sanitizeNginxConfigFileName(nginxCreateDialog.fileName, nginxCreateDialog.target);
+    if (!fileName) {
+      setErr(tr("Укажите имя файла.", "Enter a file name."));
+      return;
+    }
+    const path = `${nginxCreateTargetDir(nginxCreateDialog.target)}/${fileName}`;
+    const content = nginxCreateDialog.content;
+    setNginxSiteBusy(true);
+    setErr(null);
+    setNginxOut(null);
+    try {
+      await ensureControlApiBase(controlBase.trim());
+      const raw = await invoke<string>("control_api_put_nginx_file_json", { path, content });
+      setNginxOut(raw);
+      let putOk = true;
+      try {
+        const j = JSON.parse(raw) as {
+          ok?: boolean;
+          message?: string;
+          detail?: string | null;
+          test_output?: string | null;
+        };
+        if (typeof j.ok === "boolean" && j.ok === false) {
+          putOk = false;
+          const detail =
+            j.detail != null && String(j.detail).trim() !== ""
+              ? `\n${String(j.detail).trim()}`
+              : j.test_output != null && String(j.test_output).trim() !== ""
+                ? `\n${String(j.test_output).trim()}`
+                : "";
+          setErr(
+            `${j.message ?? tr("Сохранение nginx не удалось", "Saving nginx config failed")}${detail}`,
+          );
+        }
+      } catch {
+        /* non-JSON body */
+      }
+      if (putOk) {
+        setNginxCreateDialog(null);
+        await loadNginxInventory();
+        await loadNginxStatus();
+        await loadNginxSite();
+        setNginxPreflightBlockers([]);
+      }
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setNginxSiteBusy(false);
+    }
+  }, [
+    nginxCreateDialog,
+    nginxStatus?.installed,
+    controlBase,
+    loadNginxInventory,
+    loadNginxStatus,
+    loadNginxSite,
+    tr,
+  ]);
+
   const ensureNginx = async (mode: "api_only" | "with_ui" | "remove") => {
     const opId = ++nginxOpSeq.current;
     setNginxEnsureBusy(true);
@@ -1242,11 +1513,30 @@ export function ServerBookmarkSettingsModal({
   ];
   const nginxInstalled = Boolean(nginxStatus?.installed);
 
+  const nginxTableCounts = useMemo(() => {
+    const sites = nginxSitesPayload?.sites ?? [];
+    return {
+      all: sites.length,
+      vhost: sites.filter((s) => s.entry_kind === "vhost").length,
+      stream: sites.filter((s) => s.entry_kind === "stream").length,
+      system: sites.filter((s) => s.entry_kind === "main" || s.entry_kind === "conf_d").length,
+    };
+  }, [nginxSitesPayload?.sites]);
+
+  const filteredNginxSites = useMemo(() => {
+    const sites = nginxSitesPayload?.sites ?? [];
+    if (nginxTableFilter === "all") return sites;
+    if (nginxTableFilter === "vhost") return sites.filter((s) => s.entry_kind === "vhost");
+    if (nginxTableFilter === "stream") return sites.filter((s) => s.entry_kind === "stream");
+    return sites.filter((s) => s.entry_kind === "main" || s.entry_kind === "conf_d");
+  }, [nginxSitesPayload?.sites, nginxTableFilter]);
+
   const goTab = (id: TabId) => {
     setErr(null);
     if (id !== "nginx") {
       setNginxMiniDialog(null);
       setNginxFileEditor(null);
+      setNginxCreateDialog(null);
     }
     setTab(id);
   };
@@ -1473,16 +1763,34 @@ export function ServerBookmarkSettingsModal({
               </div>
 
               <div>
-                <label className="mb-1 block text-xs font-medium uppercase tracking-wide text-slate-500">
-                  Control API (HTTP)
-                </label>
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                    Control API (HTTP)
+                  </label>
+                  {sameServerAsActive &&
+                  (serverControlApiPublic?.trim() || serverControlApiDirect?.trim()) ? (
+                    <button
+                      type="button"
+                      onClick={applyServerControlApiBase}
+                      className={`${btnBase} border border-red-900/40 bg-red-950/30 px-2 py-1 text-[11px] text-orange-100 hover:bg-red-950/50`}
+                    >
+                      {t("bookmark.useServerControlApi")}
+                    </button>
+                  ) : null}
+                </div>
                 <input
                   type="url"
                   value={controlBase}
                   onChange={(e) => setControlBase(e.target.value)}
-                  placeholder="http://192.168.x.x"
+                  placeholder="https://shop.example.com"
                   className="w-full rounded-lg border border-white/10 bg-black/30 px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-600 focus:border-red-700/45 focus:outline-none"
                 />
+                {sameServerAsActive && serverControlApiPublic?.trim() ? (
+                  <p className="mt-1 text-xs text-emerald-400/80">
+                    {t("bookmark.serverAdvertisedControlApi")}:{" "}
+                    <code className="text-emerald-200/90">{serverControlApiPublic.trim()}</code>
+                  </p>
+                ) : null}
                 <p className="mt-1 text-xs text-slate-500">
                   {tr(
                     "Обычно это тот же хост, что и gRPC, без порта (nginx на :80/:443). Если reverse proxy нет — укажите явно ",
@@ -1676,7 +1984,13 @@ export function ServerBookmarkSettingsModal({
 
           {tab === "terminal" && sessionOk ? (
             <React.Suspense fallback={tabPanelFallback}>
-              <HostTerminalPanel controlBase={controlBase} tr={tr} restartPending={restartPending} />
+              <HostTerminalPanel
+                controlBase={controlBase}
+                serverLabel={bookmark.label}
+                tr={tr}
+                restartPending={restartPending}
+                onPopoutOpened={onClose}
+              />
             </React.Suspense>
           ) : null}
 
@@ -2124,6 +2438,204 @@ export function ServerBookmarkSettingsModal({
                   </div>
                 </div>
               ) : null}
+              {nginxCreateDialog ? (
+                <div
+                  className="absolute inset-0 z-30 flex items-center justify-center rounded-xl bg-black/75 p-3 backdrop-blur-[2px]"
+                  role="dialog"
+                  aria-modal="true"
+                  aria-labelledby="nginx-create-dialog-title"
+                >
+                  <div className="flex max-h-[min(90vh,640px)] w-full max-w-2xl flex-col rounded-xl border border-white/15 bg-[#0f0e0d] p-4 shadow-xl">
+                    <h3 id="nginx-create-dialog-title" className="text-sm font-semibold text-slate-100">
+                      {nginxCreateDialog.step === "edit"
+                        ? tr("Новая конфигурация nginx", "New nginx configuration")
+                        : tr("Имя файла", "File name")}
+                    </h3>
+                    {nginxCreateDialog.step === "edit" ? (
+                      <>
+                        <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                          {tr(
+                            "HTTP vhost → sites-available. gRPC/stream (ngix-stream, proxy_timeout) → stream.d — не включайте stream в sites-enabled.",
+                            "HTTP vhost → sites-available. gRPC/stream (ngix-stream, proxy_timeout) → stream.d — never enable stream configs in sites-enabled.",
+                          )}
+                        </p>
+                        {looksLikeStreamConfig(nginxCreateDialog.content) ? (
+                          <p className="mt-2 rounded-lg border border-amber-800/35 bg-amber-950/25 px-3 py-2 text-[11px] text-amber-100/90">
+                            {tr(
+                              "Похоже на stream-конфиг (ngix-stream). На следующем шаге выберите «stream.d», не sites-available.",
+                              "This looks like a stream config (ngix-stream). On the next step choose «stream.d», not sites-available.",
+                            )}
+                          </p>
+                        ) : null}
+                        <textarea
+                          value={nginxCreateDialog.content}
+                          onChange={(e) => {
+                            const content = e.target.value;
+                            setNginxCreateDialog((prev) => {
+                              if (!prev) return null;
+                              const next: NginxCreateDialog = { ...prev, content };
+                              if (looksLikeStreamConfig(content) && !prev.fileName.trim()) {
+                                next.target = "stream.d";
+                                next.fileName = "pirate-grpc.conf";
+                              }
+                              return next;
+                            });
+                          }}
+                          rows={16}
+                          spellCheck={false}
+                          autoFocus
+                          placeholder={tr(
+                            "server {\n    listen 80;\n    ...\n}",
+                            "server {\n    listen 80;\n    ...\n}",
+                          )}
+                          className="mt-3 min-h-[240px] flex-1 resize-y rounded-xl border border-white/10 bg-black/40 px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-100 focus:border-cyan-700/45 focus:outline-none"
+                        />
+                        <div className="mt-3 flex justify-end gap-2">
+                          <button
+                            type="button"
+                            className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5"
+                            onClick={() => setNginxCreateDialog(null)}
+                          >
+                            {tr("Отмена", "Cancel")}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!nginxCreateDialog.content.trim()}
+                            className="rounded-lg border border-cyan-800/40 bg-cyan-950/40 px-3 py-1.5 text-xs font-medium text-cyan-100 hover:bg-cyan-950/60 disabled:opacity-40"
+                            onClick={() =>
+                              setNginxCreateDialog((prev) => {
+                                if (!prev) return null;
+                                const streamish = looksLikeStreamConfig(prev.content);
+                                return {
+                                  ...prev,
+                                  step: "name",
+                                  target: streamish ? "stream.d" : prev.target,
+                                  fileName:
+                                    prev.fileName.trim() ||
+                                    (streamish ? "pirate-grpc.conf" : prev.fileName),
+                                };
+                              })
+                            }
+                          >
+                            {tr("Сохранить", "Save")}
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                          {nginxCreateDialog.target === "stream.d"
+                            ? tr(
+                                "Файл попадёт в stream.d. В nginx.conf нужен блок stream { include /etc/nginx/stream.d/*.conf; }. Не включайте через sites-enabled.",
+                                "File goes to stream.d. nginx.conf must have stream { include /etc/nginx/stream.d/*.conf; }. Do not enable via sites-enabled.",
+                              )
+                            : tr(
+                                "Файл будет создан в sites-available. Включите сайт кнопкой Enable в таблице ниже.",
+                                "File will be created under sites-available. Enable it with Enable in the table below.",
+                              )}
+                        </p>
+                        <fieldset className="mt-3">
+                          <legend className="text-[11px] font-medium text-slate-400">
+                            {tr("Куда сохранить", "Save to")}
+                          </legend>
+                          <div className="mt-1.5 flex flex-wrap gap-2">
+                            {(
+                              [
+                                ["sites-available", tr("HTTP vhost", "HTTP vhost")],
+                                ["stream.d", tr("Stream (gRPC TLS)", "Stream (gRPC TLS)")],
+                              ] as const
+                            ).map(([value, label]) => (
+                              <label
+                                key={value}
+                                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                  nginxCreateDialog.target === value
+                                    ? "border-cyan-700/45 bg-cyan-950/30 text-cyan-100"
+                                    : "border-white/10 bg-black/25 text-slate-400"
+                                }`}
+                              >
+                                <input
+                                  type="radio"
+                                  name="nginx-create-target"
+                                  className="sr-only"
+                                  checked={nginxCreateDialog.target === value}
+                                  onChange={() =>
+                                    setNginxCreateDialog((prev) =>
+                                      prev ? { ...prev, target: value } : null,
+                                    )
+                                  }
+                                />
+                                {label}
+                              </label>
+                            ))}
+                          </div>
+                        </fieldset>
+                        {nginxCreateDialog.target === "sites-available" &&
+                        looksLikeStreamConfig(nginxCreateDialog.content) ? (
+                          <p className="mt-2 rounded-lg border border-rose-800/40 bg-rose-950/25 px-3 py-2 text-[11px] text-rose-100/90">
+                            {tr(
+                              "Этот конфиг — stream, не HTTP. Выберите «Stream (gRPC TLS)», иначе nginx -t упадёт (proxy_timeout).",
+                              "This is a stream config, not HTTP. Choose «Stream (gRPC TLS)» or nginx -t will fail (proxy_timeout).",
+                            )}
+                          </p>
+                        ) : null}
+                        <label className="mt-3 block text-[11px] font-medium text-slate-400">
+                          {tr("Имя файла", "File name")}
+                        </label>
+                        <div className="mt-1 flex items-center gap-1 rounded-lg border border-white/10 bg-black/40 px-3 py-2">
+                          <span className="shrink-0 font-mono text-[11px] text-slate-500">
+                            {nginxCreateTargetDir(nginxCreateDialog.target)}/
+                          </span>
+                          <input
+                            type="text"
+                            value={nginxCreateDialog.fileName}
+                            onChange={(e) =>
+                              setNginxCreateDialog((prev) =>
+                                prev ? { ...prev, fileName: e.target.value } : null,
+                              )
+                            }
+                            autoFocus
+                            placeholder="my-site.conf"
+                            className="min-w-0 flex-1 bg-transparent font-mono text-sm text-slate-100 focus:outline-none"
+                          />
+                        </div>
+                        <div className="mt-3 flex justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={nginxSiteBusy}
+                            className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/5 disabled:opacity-40"
+                            onClick={() =>
+                              setNginxCreateDialog((prev) =>
+                                prev ? { ...prev, step: "edit" } : null,
+                              )
+                            }
+                          >
+                            {tr("Назад", "Back")}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={
+                              nginxSiteBusy ||
+                              !sanitizeNginxConfigFileName(
+                                nginxCreateDialog.fileName,
+                                nginxCreateDialog.target,
+                              ) ||
+                              (nginxCreateDialog.target === "sites-available" &&
+                                looksLikeStreamConfig(nginxCreateDialog.content))
+                            }
+                            className="rounded-lg border border-emerald-800/40 bg-emerald-950/40 px-3 py-1.5 text-xs font-medium text-emerald-100 hover:bg-emerald-950/60 disabled:opacity-40"
+                            onClick={() => void saveNginxCreateDialog()}
+                          >
+                            {nginxSiteBusy ? (
+                              <Loader2 className="inline h-3.5 w-3.5 animate-spin" />
+                            ) : null}{" "}
+                            {tr("Сохранить на сервер", "Save to server")}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : null}
               <div className="rounded-xl border border-white/10 bg-black/25 p-3 text-sm text-slate-300">
                 <p className="font-semibold text-slate-100">{t("auto.ServerBookmarkSettingsModal_tsx.51")}</p>
                 <p className="mt-2 text-xs text-slate-400">
@@ -2156,98 +2668,147 @@ export function ServerBookmarkSettingsModal({
                     На сервере no-UI сборка stack: режим «API + UI» и UI-переменные окружения скрыты.
                   </p>
                 ) : null}
+                {!nginxStatus?.site_file_exists ? (
+                  <p className="mt-2 text-xs text-amber-200/90">
+                    {tr(
+                      "Файл site ещё не создан — нажмите «Создать» или используйте ensure в разделе установки.",
+                      "Site config file is missing — click «Create» or use ensure in the installation section.",
+                    )}
+                  </p>
+                ) : null}
               </div>
 
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  disabled={nginxEnsureBusy}
-                  onClick={() => void ensureNginx("api_only")}
-                  className={`${btnBase} border border-red-800/40 bg-amber-950/30 text-amber-100 hover:bg-amber-950/50`}
-                >
-                  {nginxEnsureBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                  {nginxInstalled
-                    ? "Применить настройки nginx (API only)"
-                    : "Установить и запустить nginx (API only)"}
-                </button>
-                {allowApiWithUiMode ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={nginxEnsureBusy}
-                    onClick={() => void ensureNginx("with_ui")}
-                    className={`${btnBase} border border-red-800/40 bg-amber-950/30 text-amber-100 hover:bg-amber-950/50`}
+                    disabled={nginxSiteBusy || !nginxInstalled}
+                    onClick={() =>
+                      setNginxCreateDialog({
+                        step: "edit",
+                        content: "",
+                        fileName: "",
+                        target: "sites-available",
+                      })
+                    }
+                    className={`${btnBase} border border-cyan-800/35 bg-cyan-950/25 px-3 py-2 text-xs text-cyan-100 hover:bg-cyan-950/45`}
                   >
-                    {nginxEnsureBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                    {nginxInstalled
-                      ? "Применить настройки nginx (API + UI)"
-                      : "Установить и запустить nginx (API + UI)"}
+                    {tr("Создать", "Create")}
                   </button>
-                ) : null}
-                {nginxInstalled ? (
                   <button
                     type="button"
-                    disabled={nginxEnsureBusy}
+                    disabled={nginxSiteBusy}
                     onClick={() => {
-                      if (!confirmRemoveNginx) {
-                        setConfirmRemoveNginx(true);
-                        return;
-                      }
-                      void ensureNginx("remove");
+                      void loadNginxStatus();
+                      void loadNginxSite();
+                      void loadNginxInventory();
                     }}
-                    className={`${btnBase} border border-rose-700/50 bg-rose-950/35 text-rose-100 hover:bg-rose-950/55`}
+                    className={`${btnBase} border border-white/15 bg-white/5 px-3 py-2 text-xs text-slate-200 hover:bg-white/10`}
                   >
-                    {nginxEnsureBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                    {confirmRemoveNginx ? t("auto.ServerBookmarkSettingsModal_tsx.61") : t("auto.ServerBookmarkSettingsModal_tsx.62")}
+                    {nginxSiteBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                    {t("auto.ServerBookmarkSettingsModal_tsx.64")}
                   </button>
-                ) : null}
-                {confirmRemoveNginx && nginxInstalled ? (
+                  <span className="hidden h-5 w-px bg-white/10 sm:inline" aria-hidden />
                   <button
                     type="button"
-                    disabled={nginxEnsureBusy}
-                    onClick={() => setConfirmRemoveNginx(false)}
-                    className={`${btnBase} border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10`}
+                    disabled={nginxSiteBusy}
+                    onClick={() => void runNginxAction({ action: "validate" })}
+                    className={`${btnBase} border border-white/15 bg-white/5 px-3 py-2 text-xs text-slate-200 hover:bg-white/10`}
                   >
-                    {t("auto.ServerBookmarkSettingsModal_tsx.63")}
+                    {tr("nginx -t", "nginx -t")}
                   </button>
-                ) : null}
-                <button
-                  type="button"
-                  disabled={nginxSiteBusy}
-                  onClick={() => {
-                    void loadNginxStatus();
-                    void loadNginxSite();
-                    void loadNginxInventory();
-                  }}
-                  className={`${btnBase} border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10`}
+                  <button
+                    type="button"
+                    disabled={nginxSiteBusy}
+                    onClick={() => void runNginxAction({ action: "reload" })}
+                    className={`${btnBase} border border-emerald-800/30 bg-emerald-950/25 px-3 py-2 text-xs text-emerald-100 hover:bg-emerald-950/45`}
+                  >
+                    {tr("Перезагрузить", "Reload")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={nginxSiteBusy}
+                    onClick={() => void runNginxPreflight()}
+                    className={`${btnBase} border border-amber-800/25 bg-amber-950/20 px-3 py-2 text-xs text-amber-100/90 hover:bg-amber-950/40`}
+                  >
+                    {tr("Preflight", "Preflight")}
+                  </button>
+                </div>
+
+                <details
+                  className="rounded-xl border border-white/10 bg-black/20 p-3"
+                  open={!nginxInstalled}
                 >
-                  {nginxSiteBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                  {t("auto.ServerBookmarkSettingsModal_tsx.64")}
-                </button>
-                <button
-                  type="button"
-                  disabled={nginxSiteBusy}
-                  onClick={() => void runNginxPreflight()}
-                  className={`${btnBase} border border-amber-800/30 bg-amber-950/25 text-amber-100 hover:bg-amber-950/45`}
-                >
-                  {nginxSiteBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                  {tr("Проверка конфликтов (preflight)", "Conflict check (preflight)")}
-                </button>
-                <button
-                  type="button"
-                  disabled={nginxSiteBusy}
-                  onClick={() => void runNginxAction({ action: "validate" })}
-                  className={`${btnBase} border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10`}
-                >
-                  {tr("nginx -t (validate)", "nginx -t (validate)")}
-                </button>
-                <button
-                  type="button"
-                  disabled={nginxSiteBusy}
-                  onClick={() => void runNginxAction({ action: "reload" })}
-                  className={`${btnBase} border border-emerald-800/30 bg-emerald-950/25 text-emerald-100 hover:bg-emerald-950/45`}
-                >
-                  {tr("Перезагрузить nginx", "Reload nginx")}
-                </button>
+                  <summary className="cursor-pointer text-xs font-semibold text-slate-300">
+                    {tr("Установка и режимы Pirate", "Installation and Pirate modes")}
+                  </summary>
+                  <p className="mt-2 text-[11px] leading-relaxed text-slate-500">
+                    {nginxInstalled
+                      ? tr(
+                          "Переустановка шаблона vhost pirate и перезапуск nginx.",
+                          "Re-apply the pirate vhost template and restart nginx.",
+                        )
+                      : tr(
+                          "Установка пакета nginx и начальная настройка vhost.",
+                          "Install the nginx package and apply the initial vhost.",
+                        )}
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={nginxEnsureBusy}
+                      onClick={() => void ensureNginx("api_only")}
+                      className={`${btnBase} border border-amber-800/35 bg-amber-950/25 px-3 py-2 text-xs text-amber-100 hover:bg-amber-950/45`}
+                    >
+                      {nginxEnsureBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                      {nginxInstalled
+                        ? tr("Применить (API only)", "Apply (API only)")
+                        : tr("Установить (API only)", "Install (API only)")}
+                    </button>
+                    {allowApiWithUiMode ? (
+                      <button
+                        type="button"
+                        disabled={nginxEnsureBusy}
+                        onClick={() => void ensureNginx("with_ui")}
+                        className={`${btnBase} border border-amber-800/35 bg-amber-950/25 px-3 py-2 text-xs text-amber-100 hover:bg-amber-950/45`}
+                      >
+                        {nginxEnsureBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                        {nginxInstalled
+                          ? tr("Применить (API + UI)", "Apply (API + UI)")
+                          : tr("Установить (API + UI)", "Install (API + UI)")}
+                      </button>
+                    ) : null}
+                    {nginxInstalled ? (
+                      <button
+                        type="button"
+                        disabled={nginxEnsureBusy}
+                        onClick={() => {
+                          if (!confirmRemoveNginx) {
+                            setConfirmRemoveNginx(true);
+                            return;
+                          }
+                          void ensureNginx("remove");
+                        }}
+                        className={`${btnBase} border border-rose-700/45 bg-rose-950/30 px-3 py-2 text-xs text-rose-100 hover:bg-rose-950/50`}
+                      >
+                        {nginxEnsureBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                        {confirmRemoveNginx
+                          ? t("auto.ServerBookmarkSettingsModal_tsx.61")
+                          : t("auto.ServerBookmarkSettingsModal_tsx.62")}
+                      </button>
+                    ) : null}
+                    {confirmRemoveNginx && nginxInstalled ? (
+                      <button
+                        type="button"
+                        disabled={nginxEnsureBusy}
+                        onClick={() => setConfirmRemoveNginx(false)}
+                        className={`${btnBase} border border-white/15 bg-white/5 px-3 py-2 text-xs text-slate-200 hover:bg-white/10`}
+                      >
+                        {t("auto.ServerBookmarkSettingsModal_tsx.63")}
+                      </button>
+                    ) : null}
+                  </div>
+                </details>
               </div>
 
               {nginxSitesPayload && !nginxSitesPayload.ok && nginxSitesPayload.nginx_test_output ? (
@@ -2300,6 +2861,38 @@ export function ServerBookmarkSettingsModal({
 
               {nginxSitesPayload ? (
                 <>
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      ["all", tr("Все", "All"), nginxTableCounts.all],
+                      ["vhost", tr("HTTP vhost", "HTTP vhost"), nginxTableCounts.vhost],
+                      ["stream", tr("Stream", "Stream"), nginxTableCounts.stream],
+                      ["system", tr("Системные", "System"), nginxTableCounts.system],
+                    ] as const
+                  ).map(([id, label, count]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setNginxTableFilter(id)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                        nginxTableFilter === id
+                          ? "border-cyan-700/45 bg-cyan-950/35 text-cyan-100"
+                          : "border-white/10 bg-black/25 text-slate-400 hover:bg-white/5 hover:text-slate-200"
+                      }`}
+                    >
+                      {label}
+                      <span
+                        className={`rounded px-1 py-0.5 font-mono text-[10px] ${
+                          nginxTableFilter === id
+                            ? "bg-cyan-900/50 text-cyan-200/90"
+                            : "bg-white/5 text-slate-500"
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  ))}
+                </div>
                 <div className="overflow-x-auto rounded-xl border border-white/10">
                   <table className="min-w-full border-collapse text-left text-[11px] text-slate-200">
                     <thead className="bg-black/40 text-slate-400">
@@ -2329,8 +2922,14 @@ export function ServerBookmarkSettingsModal({
                             {tr("Нет файлов в известных каталогах.", "No files found in scanned paths.")}
                           </td>
                         </tr>
+                      ) : filteredNginxSites.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="px-2 py-4 text-center text-slate-500">
+                            {tr("Нет конфигов для выбранного фильтра.", "No configs match the selected filter.")}
+                          </td>
+                        </tr>
                       ) : null}
-                      {nginxSitesPayload.sites.map((row) => (
+                      {filteredNginxSites.map((row) => (
                         <NginxSiteTableRow
                           key={row.site_id}
                           row={row}
@@ -2551,6 +3150,11 @@ export function ServerBookmarkSettingsModal({
           </div>
         </ModalDialog>
       ) : null}
+      <OperationProgressOverlay
+        open={haUploading}
+        title={tr("Загрузка бандла на host-agent…", "Uploading bundle to host-agent…")}
+        percent={haUploadProgress}
+      />
     </>
   );
 }

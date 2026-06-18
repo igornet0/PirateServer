@@ -1,0 +1,46 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tgmarket
+      POSTGRES_PASSWORD: tgmarket
+      POSTGRES_DB: tgmarket
+    ports:
+      - "5433:5432"
+    volumes:
+      - tgmarket_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tgmarket"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgres://tgmarket:tgmarket@db:5432/tgmarket
+      JWT_SECRET: demo-jwt-secret-change-in-production
+      JWT_EXPIRY_HOURS: 24
+      PORT: 8080
+      CORS_ORIGIN: http://localhost:5173
+      CSRF_SECRET: demo-csrf-secret-change-in-production
+      RUST_LOG: tgmarket_backend=info
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+
+volumes:
+  tgmarket_pgdata:

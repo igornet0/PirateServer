@@ -13,6 +13,23 @@ server {
         try_files /login.html =404;
     }
 
+    # Short bootstrap link: https://bootstrap-host/{public_id}
+    location ~ "^/([A-Za-z0-9_-]{6,16})$" {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:8080/api/v1/public/bootstrap/$1;
+    }
+
+    # Admin desktop pair / deploy-server gRPC (DEPLOY_GRPC_PUBLIC_URL=https://host, no port).
+    location ~ ^/deploy\.DeployService/ {
+        grpc_pass grpc://pirate_grpc_h2c;
+        grpc_read_timeout 24h;
+        grpc_send_timeout 24h;
+        grpc_set_header Host $host;
+        grpc_set_header X-Real-IP $remote_addr;
+    }
+
     location / {
         try_files $uri $uri/ /index.html;
     }
@@ -25,6 +42,25 @@ server {
         proxy_set_header Connection "upgrade";
         proxy_read_timeout 86400s;
         proxy_pass http://127.0.0.1:8080;
+    }
+
+    # Stealth catalog bootstrap JSON (traffic camouflage domain).
+    location ~ ^/catalog/([^/]+)/([^/]+)$ {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:8080/api/v1/public/catalog/$1/$2;
+    }
+
+    # gRPC over catalog path prefix (TLS :443 + http2; pair with grpc_pass on 443 server block).
+    # Strip /catalog/{slug}/{item}/ prefix; named upstream cannot use grpc://name/$uri (nginx parses as invalid host).
+    location ~ ^/catalog/[^/]+/[^/]+/(.+)$ {
+        rewrite ^/catalog/[^/]+/[^/]+/(.*)$ /$1 break;
+        grpc_pass grpc://pirate_grpc_h2c;
+        grpc_read_timeout 24h;
+        grpc_send_timeout 24h;
+        grpc_set_header Host $host;
+        grpc_set_header X-Real-IP $remote_addr;
     }
 
     location /api/ {
@@ -49,6 +85,14 @@ server {
 
     location = /login {
         try_files /login.html =404;
+    }
+
+    # Short bootstrap link: https://bootstrap-host/{public_id}
+    location ~ "^/([A-Za-z0-9_-]{6,16})$" {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:8080/api/v1/public/bootstrap/$1;
     }
 
     location / {

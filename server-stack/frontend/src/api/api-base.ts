@@ -51,6 +51,33 @@ export function parseAndValidateControlApiBase(
   return { ok: true, base };
 }
 
+function normalizeHostname(host: string): string {
+  const h = host.trim().toLowerCase();
+  return h.startsWith("www.") ? h.slice(4) : h;
+}
+
+/** True when the stored API base targets the same site as the current page (incl. www). */
+function storedBaseMatchesPageOrigin(stored: string): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  try {
+    const storedUrl = new URL(stored);
+    if (storedUrl.origin === window.location.origin) {
+      return true;
+    }
+    const storedHost = normalizeHostname(storedUrl.hostname);
+    const pageHost = normalizeHostname(window.location.hostname);
+    return (
+      storedHost.length > 0 &&
+      storedHost === pageHost &&
+      storedUrl.protocol === window.location.protocol
+    );
+  } catch {
+    return false;
+  }
+}
+
 function readStoredBase(): string | null {
   try {
     const raw = localStorage.getItem(CONTROL_API_BASE_STORAGE_KEY)?.trim();
@@ -209,6 +236,10 @@ export function setDesktopDisplayStreamIntent(on: boolean): void {
 export function apiBase(): string {
   const stored = readStoredBase();
   if (stored) {
+    // Web + nginx: same host (or www alias) → relative /api/ avoids false cross-origin CORS.
+    if (!isDeployDesktopApp() && storedBaseMatchesPageOrigin(stored)) {
+      return "";
+    }
     return stored;
   }
   const raw = import.meta.env.VITE_CONTROL_API_BASE;

@@ -58,7 +58,7 @@ PORT=18788
 jq -n --arg grpc "$GRPC" \
   '{default_board: "default", boards: {default: {enabled: true, url: $grpc}}}' >"$CFG_DIR/settings.json"
 
-client board --listen "127.0.0.1:${PORT}" --endpoint "$GRPC" --session-token "$TOK" --settings "$CFG_DIR/settings.json" &
+client board --mode connect --listen "127.0.0.1:${PORT}" --endpoint "$GRPC" --session-token "$TOK" --settings "$CFG_DIR/settings.json" &
 BPID=$!
 sleep 5
 

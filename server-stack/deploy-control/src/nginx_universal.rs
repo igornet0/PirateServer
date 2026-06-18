@@ -20,6 +20,7 @@ const MAX_FILE_BYTES: usize = 256 * 1024;
 const SITES_AVAILABLE: &str = "/etc/nginx/sites-available";
 const SITES_ENABLED: &str = "/etc/nginx/sites-enabled";
 const CONF_D: &str = "/etc/nginx/conf.d";
+const STREAM_D: &str = "/etc/nginx/stream.d";
 const NGINX_MAIN: &str = "/etc/nginx/nginx.conf";
 
 fn is_pirate_marker(content: &str) -> bool {
@@ -501,6 +502,111 @@ fn probe_to_post_check_fields(pr: &HttpsLocalProbe) -> (Option<String>, Option<i
     (probe_host, curl_exit)
 }
 
+/// True when main config includes stream.d snippets (stream { include … }).
+fn nginx_main_includes_stream_d(main_content: &str) -> bool {
+    let mut in_stream = false;
+    for line in main_content.lines() {
+        let t = strip_line_comment(line).trim();
+        if t.is_empty() {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("stream") && t.contains('{') {
+            in_stream = true;
+            if low.contains("stream.d") {
+                return true;
+            }
+            continue;
+        }
+        if in_stream {
+            if t == "}" {
+                in_stream = false;
+                continue;
+            }
+            if low.contains("stream.d") {
+                return true;
+            }
+        }
+    }
+    main_content.contains("stream.d")
+}
+
+fn parse_stream_file_diagnostics(path: &Path, content: &str, stream_active: bool) -> NginxSiteEntryView {
+    let mut warnings = vec![];
+    let mut ports: Vec<u16> = vec![];
+    let mut upstreams: Vec<String> = vec![];
+    for line in content.lines() {
+        let (p, _) = collect_listen_info(line);
+        for x in p {
+            if !ports.contains(&x) {
+                ports.push(x);
+            }
+        }
+        let t = strip_line_comment(line).trim();
+        if t.to_ascii_lowercase().starts_with("upstream ") {
+            if let Some(name) = t.split_whitespace().nth(1) {
+                let name = name.trim_end_matches('{').trim_end_matches(';');
+                if !name.is_empty() && !upstreams.contains(&name.to_string()) {
+                    upstreams.push(name.to_string());
+                }
+            }
+        }
+    }
+    if ports.is_empty() {
+        warnings.push("no listen ports detected in stream server block".to_string());
+    }
+    let ssl = has_ssl_directives(content);
+    if ssl {
+        for line in content.lines() {
+            if let Some(p) = extract_ssl_certificate_path_token(line) {
+                if p.starts_with('$') {
+                    warnings.push(format!(
+                        "ssl_certificate path is a variable; file presence not verified: {p}"
+                    ));
+                } else if !p.starts_with('/') {
+                    warnings.push(format!(
+                        "ssl_certificate path is not absolute; file presence not verified: {p}"
+                    ));
+                } else if !privileged_path_is_file(&p) {
+                    warnings.push(format!("ssl_certificate file missing: {p}"));
+                }
+            }
+        }
+    }
+    let mut domains: Vec<String> = vec![];
+    for p in &ports {
+        domains.push(format!(":{p}"));
+    }
+    for u in &upstreams {
+        domains.push(format!("upstream:{u}"));
+    }
+    if domains.is_empty() {
+        domains.push("_".to_string());
+    }
+    NginxSiteEntryView {
+        site_id: nginx_site_id_for_path(path),
+        file_name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string()),
+        path: path.display().to_string(),
+        entry_kind: "stream".to_string(),
+        active: stream_active,
+        enabled: stream_active,
+        enabled_path: None,
+        domains,
+        ssl_enabled: ssl,
+        listen_ports: ports,
+        managed_by: if is_pirate_marker(content) {
+            "pirate".into()
+        } else {
+            "external".into()
+        },
+        is_ui_stack: false,
+        parse_warnings: warnings,
+    }
+}
+
 fn parse_file_diagnostics(
     path: &Path,
     content: &str,
@@ -588,8 +694,10 @@ pub fn collect_nginx_sites(pirate_site_path: &Path, ops_script: &Path) -> Result
         global_warnings.push(format!("nginx -t: {}", test_out.trim()));
     }
     let mut sites: Vec<NginxSiteEntryView> = vec![];
+    let mut stream_d_included = false;
     if Path::new(NGINX_MAIN).is_file() {
         let c = read_file_limited(Path::new(NGINX_MAIN))?;
+        stream_d_included = nginx_main_includes_stream_d(&c);
         let mut m = parse_file_diagnostics(Path::new(NGINX_MAIN), &c, "main", pirate_site_path);
         m.active = true;
         m.enabled = true;
@@ -621,6 +729,40 @@ pub fn collect_nginx_sites(pirate_site_path: &Path, ops_script: &Path) -> Result
             m.active = true;
             m.enabled = true;
             sites.push(m);
+        }
+    }
+    if let Ok(dir) = fs::read_dir(STREAM_D) {
+        for e in dir.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            if p.extension().and_then(|e| e.to_str()) != Some("conf") {
+                continue;
+            }
+            let c = match read_file_limited(&p) {
+                Ok(s) => s,
+                Err(e) => {
+                    global_warnings.push(e.to_string());
+                    continue;
+                }
+            };
+            if c.is_empty() {
+                continue;
+            }
+            sites.push(parse_stream_file_diagnostics(&p, &c, stream_d_included));
+        }
+    }
+    if !stream_d_included && Path::new(STREAM_D).is_dir() {
+        if fs::read_dir(STREAM_D)
+            .ok()
+            .map(|d| d.flatten().any(|e| e.path().is_file()))
+            .unwrap_or(false)
+        {
+            global_warnings.push(
+                "stream.d configs present but nginx.conf has no stream { include … stream.d …; }"
+                    .to_string(),
+            );
         }
     }
     let mut enabled_by_target: HashMap<String, String> = HashMap::new();
@@ -682,8 +824,9 @@ pub fn collect_nginx_sites(pirate_site_path: &Path, ops_script: &Path) -> Result
         let r = |k: &str| match k {
             "main" => 0u8,
             "conf_d" => 1u8,
-            "vhost" => 2u8,
-            _ => 3u8,
+            "stream" => 2u8,
+            "vhost" => 3u8,
+            _ => 4u8,
         };
         r(&a.entry_kind)
             .cmp(&r(&b.entry_kind))
@@ -1263,5 +1406,33 @@ mod tests {
     fn extract_ssl_certificate_variable_path() {
         let p = extract_ssl_certificate_path_token("ssl_certificate $ssl_client_cert;").unwrap();
         assert_eq!(p, "$ssl_client_cert");
+    }
+
+    #[test]
+    fn nginx_main_includes_stream_d_detects_include() {
+        let c = r#"
+events {}
+http { include sites-enabled/*; }
+stream { include /etc/nginx/stream.d/*.conf; }
+"#;
+        assert!(nginx_main_includes_stream_d(c));
+    }
+
+    #[test]
+    fn parse_stream_file_diagnostics_ports_and_upstream() {
+        let c = r#"
+upstream pirate_grpc_h2c { server 127.0.0.1:50051; }
+server {
+    listen 50051 ssl;
+    proxy_pass pirate_grpc_h2c;
+}
+"#;
+        let m = parse_stream_file_diagnostics(Path::new("/etc/nginx/stream.d/pirate-grpc.conf"), c, true);
+        assert_eq!(m.entry_kind, "stream");
+        assert!(m.listen_ports.contains(&50051));
+        assert!(m.domains.iter().any(|d| d == ":50051"));
+        assert!(m.domains.iter().any(|d| d == "upstream:pirate_grpc_h2c"));
+        assert!(m.ssl_enabled);
+        assert!(m.active);
     }
 }

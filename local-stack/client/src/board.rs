@@ -8,6 +8,7 @@ use crate::proxy_trace::{compact_grpc_endpoint_for_log, trace_log, ProxyTraceBuf
 use crate::routing::resolve_board_for_host;
 use crate::routing_rules::{tunnel_decision, TunnelDecision};
 use crate::settings::{BoardConfig, SettingsSnapshot};
+use crate::transport_security::quic_tls_insecure_effective;
 use deploy_auth::attach_auth_metadata;
 use deploy_proto::deploy::{proxy_client_msg, proxy_server_msg, ProxyClientMsg, ProxyOpen};
 use wire_protocol::parse_subscription_uri;
@@ -20,12 +21,39 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Request;
 
 const MAX_HEADER_READ: usize = 64 * 1024;
 const MAX_CHUNK: usize = 256 * 1024;
+const DEFAULT_MAX_CONNECTIONS: usize = 512;
+const DEFAULT_TUNNEL_WAIT_MS: u64 = 8000;
+const DEFAULT_BOARD_MAX_TUNNELS: usize = 192;
+
+fn board_tunnel_wait_ms() -> u64 {
+    std::env::var("PIRATE_BOARD_TUNNEL_WAIT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_TUNNEL_WAIT_MS)
+        .clamp(0, 30_000)
+}
+
+pub fn default_board_max_tunnels() -> usize {
+    std::env::var("PIRATE_MAX_CONCURRENT_TUNNELS_DEFAULT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_BOARD_MAX_TUNNELS)
+        .max(1)
+}
+
+fn board_max_connections() -> usize {
+    std::env::var("PIRATE_BOARD_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_MAX_CONNECTIONS)
+        .max(1)
+}
 
 fn grpc_host_from_endpoint(ep: &str) -> String {
     let u = ep.trim();
@@ -43,9 +71,21 @@ fn grpc_host_from_endpoint(ep: &str) -> String {
 }
 
 fn client_wants_quic(cfg: &BoardConfig) -> bool {
-    match cfg.transport_mode.as_ref().map(|s| s.trim().to_ascii_lowercase()) {
+    match cfg
+        .transport_mode
+        .as_ref()
+        .map(|s| s.trim().to_ascii_lowercase())
+    {
         Some(ref t) if t == "tcp" => false,
-        _ => true,
+        Some(ref t) if t == "quic" => true,
+        _ => {
+            let has_pin = cfg
+                .quic_tls_cert_sha256
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            cfg.quic_tls_insecure || has_pin
+        }
     }
 }
 
@@ -113,24 +153,92 @@ fn parse_connect_request(header_bytes: &[u8]) -> Result<(String, u16), Box<dyn s
     parse_connect_target(target).ok_or_else(|| "invalid CONNECT target".into())
 }
 
+fn board_has_session_token(cfg: &BoardConfig) -> bool {
+    cfg.session_token
+        .as_ref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Prefer VPN/proxy boards with a session token when the requested board has none.
+fn find_board_with_session_token(
+    snap: &SettingsSnapshot,
+    exclude_id: &str,
+) -> Option<(BoardConfig, String)> {
+    let def = snap.data.default_board.trim();
+    if !def.is_empty() && def != exclude_id {
+        if let Some(cfg) = snap.data.boards.get(def) {
+            if cfg.enabled && board_has_session_token(cfg) {
+                return Some((cfg.clone(), def.to_string()));
+            }
+        }
+    }
+    let mut vpn_boards: Vec<_> = snap
+        .data
+        .boards
+        .iter()
+        .filter(|(k, c)| {
+            k.as_str() != exclude_id
+                && c.enabled
+                && board_has_session_token(c)
+                && k.starts_with("vpn-")
+        })
+        .map(|(k, c)| (k.clone(), c.clone()))
+        .collect();
+    vpn_boards.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((k, c)) = vpn_boards.into_iter().next() {
+        return Some((c, k));
+    }
+    for (k, cfg) in snap.data.boards.iter() {
+        if k.as_str() != exclude_id && cfg.enabled && board_has_session_token(cfg) {
+            return Some((cfg.clone(), k.clone()));
+        }
+    }
+    None
+}
+
+/// Resolve board config and canonical id (public for system tunnel setup).
+pub fn board_config_for_id(snap: &SettingsSnapshot, board_id: &str) -> (BoardConfig, String) {
+    board_config(snap, board_id)
+}
+
 fn board_config(snap: &SettingsSnapshot, board_id: &str) -> (BoardConfig, String) {
+    let (cfg, id) = board_config_direct(snap, board_id);
+    if board_has_session_token(&cfg) {
+        return (cfg, id);
+    }
+    if let Some((fb_cfg, fb_id)) = find_board_with_session_token(snap, &id) {
+        eprintln!("pirate board: board {id} has no session_token; using {fb_id}");
+        return (fb_cfg, fb_id);
+    }
+    (cfg, id)
+}
+
+fn board_config_direct(snap: &SettingsSnapshot, board_id: &str) -> (BoardConfig, String) {
     let def = snap.data.default_board.trim();
     let id = if board_id.is_empty() {
         if def.is_empty() {
-            "default"
+            "default".to_string()
         } else {
-            def
+            def.to_string()
         }
     } else {
-        board_id
+        board_id.to_string()
     };
-    let cfg = snap
-        .data
-        .boards
-        .get(id)
-        .cloned()
-        .unwrap_or_default();
-    (cfg, id.to_string())
+    if let Some(cfg) = snap.data.boards.get(&id) {
+        return (cfg.clone(), id);
+    }
+    for fallback in [def, "default"] {
+        let key = fallback.trim();
+        if !key.is_empty() && key != id.as_str() {
+            if let Some(cfg) = snap.data.boards.get(key) {
+                return (cfg.clone(), key.to_string());
+            }
+        }
+    }
+    let mut cfg = BoardConfig::default();
+    cfg.enabled = true;
+    (cfg, id)
 }
 
 fn resolve_grpc_url(board: &BoardConfig, cli_endpoint: &str, connection_url: &str) -> String {
@@ -175,11 +283,27 @@ pub async fn run_board(
     pool: Arc<ConnectionManager>,
     session_token_cli: Option<&str>,
     trace: Option<Arc<ProxyTraceBuffer>>,
+    fail_closed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(listen).await?;
-    eprintln!("pirate board listening on {listen}");
+    let admission = Arc::new(Semaphore::new(board_max_connections()));
+    eprintln!(
+        "pirate board listening on {listen} (max {} connections)",
+        board_max_connections()
+    );
     loop {
-        let (sock, peer) = listener.accept().await?;
+        let (mut sock, peer) = listener.accept().await?;
+        let permit = match admission.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            }
+        };
         let peer_addr = peer.to_string();
         let grpc_endpoint = grpc_endpoint.to_string();
         let connection_url = connection_url.to_string();
@@ -191,6 +315,7 @@ pub async fn run_board(
         let tok = session_token_cli.map(|s| s.to_string());
         let trace = trace.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle_one_connection(
                 sock,
                 peer_addr,
@@ -203,6 +328,7 @@ pub async fn run_board(
                 pool,
                 tok.as_deref(),
                 trace,
+                fail_closed,
             )
             .await
             {
@@ -224,6 +350,7 @@ async fn handle_one_connection(
     pool: Arc<ConnectionManager>,
     session_token_cli: Option<&str>,
     trace: Option<Arc<ProxyTraceBuffer>>,
+    fail_closed_override: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (headers_only, tail) = read_http_headers(&mut local).await?;
     let (host, port) = parse_connect_request(&headers_only)?;
@@ -260,22 +387,24 @@ async fn handle_one_connection(
         });
         let ep = resolve_grpc_url(&board_cfg, grpc_endpoint, connection_url);
         let session_tok = session_token_for_board(&board_cfg, session_token_cli);
-        let max_tunnels = board_cfg.max_concurrent_tunnels.or_else(|| {
-            std::env::var("PIRATE_MAX_CONCURRENT_TUNNELS_DEFAULT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        }).or(Some(10));
+        let max_tunnels = board_cfg
+            .max_concurrent_tunnels
+            .or(Some(default_board_max_tunnels()));
         (board_cfg, ep, session_tok, max_tunnels, wire_parsed)
     };
 
     let decision = {
         let snap = settings.read();
-        tunnel_decision(
+        let mut decision = tunnel_decision(
             &host,
             &board_cfg,
             &snap.data.global,
             snap.compiled_default_rules.as_ref(),
-        )?
+        )?;
+        if fail_closed_override || snap.data.global.fail_closed {
+            decision = crate::routing_rules::apply_fail_closed(decision, true);
+        }
+        decision
     };
 
     match decision {
@@ -316,19 +445,50 @@ async fn handle_one_connection(
     let route_tunnel = format!("gRPC({ep_short}) -> {target_label}");
 
     let sem = pool.semaphore_for(&ep, max_tunnels);
-    let _permit = match sem.acquire_owned().await {
-        Ok(p) => p,
-        Err(e) => {
-            trace_log(
-                &trace,
-                &peer_addr,
-                &target_label,
-                "tunnel",
-                &route_tunnel,
-                false,
-                Some(format!("concurrency: {e}")),
-            );
-            return Err(format!("concurrency: {e}").into());
+    let wait_ms = board_tunnel_wait_ms();
+    let _permit = if wait_ms == 0 {
+        match sem.try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                trace_log(
+                    &trace,
+                    &peer_addr,
+                    &target_label,
+                    "tunnel",
+                    &route_tunnel,
+                    false,
+                    Some("gRPC tunnel pool full".into()),
+                );
+                local
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await?;
+                return Ok(());
+            }
+        }
+    } else {
+        match tokio::time::timeout(Duration::from_millis(wait_ms), sem.acquire_owned()).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) | Err(_) => {
+                trace_log(
+                    &trace,
+                    &peer_addr,
+                    &target_label,
+                    "tunnel",
+                    &route_tunnel,
+                    false,
+                    Some(format!(
+                        "gRPC tunnel pool full (waited {wait_ms}ms)"
+                    )),
+                );
+                local
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await?;
+                return Ok(());
+            }
         }
     };
 
@@ -391,6 +551,7 @@ async fn handle_one_connection(
             wire_config_json: wire_json_o,
             tunnel_priority,
             prefer_quic_data_plane: Some(prefer_quic),
+            transport: None,
         })),
     };
     if let Err(e) = tx_req.send(open).await {
@@ -592,13 +753,19 @@ async fn handle_one_connection(
             true,
             None,
         );
+        let strict_tls = {
+            let snap = settings.read();
+            snap.data.global.strict_tls
+        };
+        let quic_insecure = quic_tls_insecure_effective(&board_cfg, strict_tls);
         return crate::quic::relay_quic_data_plane(
             &qh,
             qp,
             &open_ok.data_plane_ticket,
             &host,
             port,
-            board_cfg.quic_tls_insecure,
+            quic_insecure,
+            board_cfg.quic_tls_cert_sha256.as_deref(),
             tail,
             local,
         )
@@ -821,4 +988,30 @@ async fn direct_connect_tunnel(
     up.abort();
     let _ = lw.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::SettingsSnapshot;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    #[test]
+    fn board_fallback_to_vpn_board_with_session_token() {
+        let mut boards = HashMap::new();
+        boards.insert("default".into(), BoardConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut vpn = BoardConfig::default();
+        vpn.enabled = true;
+        vpn.session_token = Some("tok".into());
+        boards.insert("vpn-abc".into(), vpn);
+        let mut snap = SettingsSnapshot::empty(PathBuf::from("test.json"));
+        snap.data.default_board = "default".into();
+        snap.data.boards = boards;
+        let (_, id) = board_config_for_id(&snap, "default");
+        assert_eq!(id, "vpn-abc");
+    }
 }

@@ -1,0 +1,33 @@
+[package]
+name = "pirate-vpn-app"
+version = "0.2.0"
+edition = "2021"
+description = "PirateVPN desktop shared library (Tauri backend)"
+autobins = false
+
+[lib]
+name = "pirate_vpn_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pirate-vpn-tunnel-worker"
+path = "src/bin/pirate-vpn-tunnel-worker.rs"
+
+[dependencies]
+vpn-client = { path = "../vpn-client" }
+deploy-auth = { path = "../../server-stack/deploy-auth" }
+deploy-core = { path = "../../server-stack/deploy-core" }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+ed25519-dalek = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+vpn-mobile-core = { path = "../vpn-mobile-core" }

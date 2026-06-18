@@ -4,6 +4,9 @@ import {
   cmdVarsInvokeArg,
   defaultCmdVarValues,
   fetchCmdPlaceholders,
+  fetchServerHostCmdDefaults,
+  filterAutoHostPlaceholders,
+  mergeHostDefaultsIntoCmdVars,
   type CmdPlaceholder,
 } from "./cmdVars";
 
@@ -12,6 +15,7 @@ export function useCmdVarsPrompt(projectPath: string | null, language: string) {
   const [placeholders, setPlaceholders] = useState<CmdPlaceholder[]>([]);
   const [values, setValues] = useState<Record<string, string>>({});
   const [title, setTitle] = useState("");
+  const [hostDefaults, setHostDefaults] = useState<Record<string, string>>({});
   const resolveRef = useRef<((v: Record<string, string> | null) => void) | null>(null);
 
   const promptCmdVars = useCallback(
@@ -19,12 +23,17 @@ export function useCmdVarsPrompt(projectPath: string | null, language: string) {
       const path = projectPath?.trim();
       if (!path) return {};
       const list = await fetchCmdPlaceholders(path, phases);
-      if (list.length === 0) return {};
+      const hostDefaults = await fetchServerHostCmdDefaults();
+      const visible = filterAutoHostPlaceholders(list, hostDefaults);
+      if (visible.length === 0) {
+        return mergeHostDefaultsIntoCmdVars({}, hostDefaults);
+      }
       return new Promise((resolve) => {
         resolveRef.current = resolve;
         setTitle(dialogTitle);
-        setPlaceholders(list);
-        setValues(defaultCmdVarValues(list));
+        setHostDefaults(hostDefaults);
+        setPlaceholders(visible);
+        setValues(defaultCmdVarValues(visible, hostDefaults));
         setOpen(true);
       });
     },
@@ -46,7 +55,7 @@ export function useCmdVarsPrompt(projectPath: string | null, language: string) {
       values={values}
       language={language}
       onChange={(name, value) => setValues((prev) => ({ ...prev, [name]: value }))}
-      onConfirm={() => close(cmdVarsInvokeArg(values))}
+      onConfirm={() => close(cmdVarsInvokeArg(mergeHostDefaultsIntoCmdVars(values, hostDefaults)))}
       onCancel={() => close(null)}
     />
   );

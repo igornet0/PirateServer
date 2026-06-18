@@ -81,6 +81,7 @@ pub fn open() -> Result<Connection, rusqlite::Error> {
     migrate_bookmarks(&c)?;
     migrate_connection_control_api(&c)?;
     migrate_control_api_jwt(&c)?;
+    migrate_control_api_auth_table(&c)?;
     migrate_display_stream_prefs(&c)?;
     migrate_db_direct(&c)?;
     Ok(c)
@@ -132,6 +133,33 @@ fn migrate_control_api_jwt(c: &Connection) -> Result<(), rusqlite::Error> {
             "ALTER TABLE connection ADD COLUMN control_api_jwt_expires_at_ms INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
+    }
+    Ok(())
+}
+
+fn migrate_control_api_auth_table(c: &Connection) -> Result<(), rusqlite::Error> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS control_api_auth (
+            base_url TEXT PRIMARY KEY,
+            jwt TEXT NOT NULL DEFAULT '',
+            expires_at_ms INTEGER NOT NULL DEFAULT 0
+        );",
+    )?;
+    // One-time copy of legacy single-host JWT into per-base table.
+    let row = c.query_row(
+        "SELECT control_api_base_url, control_api_jwt, control_api_jwt_expires_at_ms FROM connection WHERE id = 1",
+        [],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+    );
+    if let Ok((base, jwt, exp)) = row {
+        let base = base.trim().trim_end_matches('/').to_string();
+        let jwt = jwt.trim().to_string();
+        if !base.is_empty() && !jwt.is_empty() {
+            let _ = c.execute(
+                "INSERT OR IGNORE INTO control_api_auth (base_url, jwt, expires_at_ms) VALUES (?1, ?2, ?3)",
+                rusqlite::params![base, jwt, exp],
+            );
+        }
     }
     Ok(())
 }

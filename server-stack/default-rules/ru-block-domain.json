@@ -1,6 +1,6 @@
 {
     "version": 1,
-    "last_updated": "2026-04-12",
+    "last_updated": "2026-06-05",
     "domains_our": [
       "facebook.com",
       "instagram.com",
@@ -8,34 +8,53 @@
       "t.co",
       "youtube.com",
       "youtu.be",
-  
+      "ytimg.com",
+      "youtube-nocookie.com",
+      "youtubei.googleapis.com",
+      "ggpht.com",
+      "gstatic.com",
+      "googleapis.com",
+      "google.com",
+
+      "openai.com",
+      "chatgpt.com",
+      "oaistatic.com",
+      "auth.openai.com",
+      "api.openai.com",
+      "cdn.openai.com",
+      "ab.chatgpt.com",
+      "ws.chatgpt.com",
+
+      "grok.com",
+      "x.ai",
+
       "telegram.org",
       "web.telegram.org",
       "api.telegram.org",
-  
+
       "whatsapp.com",
       "web.whatsapp.com",
-  
+
       "signal.org",
-  
+
       "snapchat.com",
-  
+
       "roblox.com",
-  
+
       "linkedin.com",
-  
+
       "bbc.com",
       "bbc.co.uk",
-  
+
       "meduza.io",
       "zona.media",
       "istories.media",
-  
+
       "kasparov.ru",
       "grani.ru",
-  
+
       "rutracker.org",
-  
+
       "zerkalo.io"
     ],
     "domain_patterns_our": [
@@ -44,15 +63,30 @@
       "*.twitter.com",
       "*.youtube.com",
       "*.googlevideo.com",
-  
+      "*.ytimg.com",
+      "*.youtube-nocookie.com",
+      "*.youtubei.googleapis.com",
+      "*.ggpht.com",
+      "*.gstatic.com",
+      "*.googleapis.com",
+      "*.google.com",
+
+      "*.openai.com",
+      "*.chatgpt.com",
+      "*.oaistatic.com",
+      "*oaiusercontent.com",
+
+      "*.grok.com",
+      "*.x.ai",
+
       "*.telegram.org",
       "*.whatsapp.com",
-  
+
       "*.bbc.*",
-  
+
       "*.meduza.io",
       "*.zona.media",
-  
+
       "*.vpn.*",
       "*.proxy.*"
     ],
@@ -60,7 +94,23 @@
       "31.13.64.0/18",
       "157.240.0.0/16",
       "149.154.160.0/20",
-      "91.108.4.0/22"
+      "91.108.4.0/22",
+      "91.108.8.0/22",
+      "91.108.12.0/22",
+      "91.108.16.0/22",
+      "91.108.56.0/22",
+      "91.108.58.0/23",
+      "91.108.50.0/24",
+      "91.108.51.0/24",
+      "91.105.192.0/23",
+      "91.108.20.0/22",
+      "185.76.151.0/24",
+      "95.161.64.0/20",
+      "194.221.0.0/16",
+      "142.250.0.0/15",
+      "172.217.0.0/16",
+      "74.125.0.0/16",
+      "216.58.0.0/16"
     ],
     "categories_our": {
       "social": [
@@ -79,6 +129,12 @@
         "meduza.io",
         "zona.media"
       ],
+      "ai": [
+        "openai.com",
+        "chatgpt.com",
+        "grok.com",
+        "x.ai"
+      ],
       "torrent": [
         "rutracker.org"
       ],
@@ -89,7 +145,9 @@
     },
     "notes": {
       "important": "Russia uses DPI and DNS blocking; domains may be partially accessible or throttled.",
-      "ip_warning": "IP ranges overlap with shared infrastructure (Meta, Telegram). Blocking IP may break unrelated services.",
-      "dynamic": "List is incomplete and constantly changing."
+      "ip_warning": "IP ranges overlap with shared infrastructure (Meta, Telegram, Google). Blocking IP may break unrelated services.",
+      "dynamic": "List is incomplete and constantly changing.",
+      "telegram_cidr_source": "core.telegram.org/resources/cidr.txt + 194.221.0.0/16, 95.161.64.0/20 from DC logs",
+      "google_cidr_tunnel": "142.250.0.0/15 and 172.217.0.0/16 in ips_our (tunnel, not block) for YouTube CDN IP-only connections"
     }
   }

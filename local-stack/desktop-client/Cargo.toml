@@ -1,6 +1,6 @@
 [package]
 name = "pirate-desktop"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Pirate Client desktop shared library (Tauri backend helpers)"
 autobins = false
@@ -44,6 +44,10 @@ async-trait = "0.1"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+serial_test = "3"
 
 [features]
 default = ["direct-pg", "direct-mysql", "direct-redis"]

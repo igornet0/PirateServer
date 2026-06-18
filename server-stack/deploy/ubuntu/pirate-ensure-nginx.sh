@@ -26,7 +26,7 @@ if ! command -v nginx >/dev/null 2>&1; then
   apt-get install -y -qq nginx openssl ca-certificates
 fi
 
-mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled /etc/nginx/stream.d
 SITE=/etc/nginx/sites-available/pirate
 
 if [[ "$MODE" == "with_ui" ]]; then

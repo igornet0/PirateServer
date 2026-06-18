@@ -1,0 +1,534 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    @apply antialiased;
+  }
+
+  html.dark body {
+    @apply min-h-screen text-slate-100;
+    background-color: #050204;
+    background-image:
+      radial-gradient(ellipse 90% 55% at 50% -5%, rgba(212, 175, 55, 0.1), transparent 55%),
+      radial-gradient(ellipse 70% 45% at 85% 95%, rgba(34, 197, 94, 0.06), transparent 50%),
+      linear-gradient(180deg, #050204 0%, #0a0a0a 48%, #050204 100%);
+  }
+
+  html.light body {
+    @apply min-h-screen text-stone-800;
+    background-color: #f8f2e8;
+    background-image:
+      radial-gradient(ellipse 85% 50% at 50% 0%, rgba(212, 175, 55, 0.14), transparent 55%),
+      radial-gradient(ellipse 60% 40% at 90% 100%, rgba(52, 211, 153, 0.08), transparent 50%),
+      linear-gradient(180deg, #fdfaf5 0%, #f8f2e8 50%, #f3ebe0 100%);
+  }
+
+  #app {
+    min-height: 100vh;
+  }
+}
+
+@layer components {
+  html.light .text-accent {
+    @apply text-gold-light;
+  }
+
+  html.dark .text-accent {
+    @apply text-gold;
+  }
+
+  .vpn-shell {
+    @apply relative isolate min-h-screen;
+  }
+
+  .vpn-shell::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    background-image: url("/logo.png");
+    background-repeat: no-repeat;
+    background-position: center 42%;
+    background-size: min(340px, 78vw);
+    opacity: 0.07;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  html.light .vpn-shell::before {
+    opacity: 0.05;
+  }
+
+  .vpn-shell > * {
+    position: relative;
+    z-index: 1;
+  }
+
+  .vpn-brand-logo {
+    @apply mx-auto h-24 w-24 object-contain;
+    filter: drop-shadow(0 0 28px rgba(212, 175, 55, 0.22));
+  }
+
+  html.light .vpn-brand-logo {
+    filter: drop-shadow(0 4px 24px rgba(120, 90, 40, 0.18));
+  }
+
+  .vpn-brand-title {
+    @apply font-display text-2xl font-bold tracking-[0.18em] text-accent;
+  }
+
+  .icon-btn {
+    @apply rounded-xl border p-2.5 transition-colors;
+  }
+
+  html.dark .icon-btn {
+    @apply border-white/10 bg-black/35 text-slate-300 hover:border-gold/25 hover:bg-black/55 hover:text-gold;
+  }
+
+  html.light .icon-btn {
+    @apply border-stone-200/90 bg-cream-panel/90 text-stone-600 shadow-panel hover:border-amber-300/70 hover:bg-cream-100 hover:text-amber-900;
+  }
+
+  .connection-status {
+    @apply relative inline-flex items-center gap-2.5 overflow-hidden rounded-2xl px-3.5 py-2;
+    min-width: 9.5rem;
+  }
+
+  .connection-status__frost {
+    @apply pointer-events-none absolute inset-0;
+    background:
+      linear-gradient(135deg, rgba(255, 255, 255, 0.14) 0%, transparent 42%, rgba(186, 230, 253, 0.08) 100%),
+      radial-gradient(circle at 18% 22%, rgba(255, 255, 255, 0.12), transparent 48%);
+  }
+
+  .connection-status__glow {
+    @apply pointer-events-none absolute rounded-full blur-xl;
+    width: 3.5rem;
+    height: 3.5rem;
+    opacity: 0.55;
+  }
+
+  .connection-status__glow--left {
+    left: -0.75rem;
+    top: 50%;
+    transform: translateY(-50%);
+    background: rgba(248, 113, 113, 0.35);
+  }
+
+  .connection-status__glow--right {
+    right: -0.5rem;
+    top: 50%;
+    transform: translateY(-50%);
+    background: rgba(212, 175, 55, 0.22);
+  }
+
+  .connection-status__icon-wrap {
+    @apply relative z-[1] flex h-8 w-8 shrink-0 items-center justify-center rounded-xl;
+  }
+
+  .connection-status__icon-svg {
+    @apply h-[18px] w-[18px];
+  }
+
+  .connection-status__text {
+    @apply relative z-[1] flex min-w-0 flex-col items-start leading-tight;
+  }
+
+  .connection-status__label {
+    @apply text-[12px] font-semibold tracking-wide;
+  }
+
+  .connection-status__time {
+    @apply font-mono text-[10px] opacity-80;
+  }
+
+  .connection-status__time--warn {
+    @apply text-amber-200 opacity-100;
+  }
+
+  .connection-status__waves {
+    @apply relative z-[1] h-4 w-8 shrink-0;
+  }
+
+  .connection-status__wave {
+    transform-origin: center;
+  }
+
+  .connection-status__wave--1 {
+    animation: status-wave 2.4s ease-in-out infinite;
+  }
+
+  .connection-status__wave--2 {
+    animation: status-wave 2.4s ease-in-out infinite 0.35s;
+  }
+
+  @keyframes status-wave {
+    0%,
+    100% {
+      opacity: 0.35;
+      transform: scaleX(0.82);
+    }
+    50% {
+      opacity: 1;
+      transform: scaleX(1);
+    }
+  }
+
+  html.dark .connection-status--idle {
+    color: #bfdbfe;
+    background: linear-gradient(135deg, rgba(15, 40, 72, 0.92), rgba(8, 22, 48, 0.96));
+    border: 1px solid rgba(125, 211, 252, 0.28);
+    box-shadow:
+      0 0 0 1px rgba(186, 230, 253, 0.06) inset,
+      0 4px 20px rgba(14, 116, 178, 0.18),
+      0 0 32px rgba(56, 189, 248, 0.08);
+  }
+
+  html.dark .connection-status--idle .connection-status__icon-wrap {
+    background: rgba(56, 189, 248, 0.12);
+    box-shadow: 0 0 0 1px rgba(125, 211, 252, 0.2) inset;
+  }
+
+  html.dark .connection-status--active {
+    color: #fecaca;
+    background: linear-gradient(135deg, rgba(88, 12, 24, 0.95), rgba(42, 8, 14, 0.98));
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    box-shadow:
+      0 0 0 1px rgba(212, 175, 55, 0.12) inset,
+      0 4px 24px rgba(220, 38, 38, 0.28),
+      0 0 40px rgba(239, 68, 68, 0.12);
+  }
+
+  html.dark .connection-status--active .connection-status__icon-wrap {
+    color: #fff1f2;
+    background: rgba(239, 68, 68, 0.18);
+    box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.28) inset;
+  }
+
+  html.dark .connection-status--active .connection-status__label {
+    color: #ffe4e6;
+  }
+
+  html.light .connection-status--idle {
+    color: #1e4a7a;
+    background: linear-gradient(135deg, rgba(224, 242, 254, 0.98), rgba(186, 230, 253, 0.88));
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.7) inset,
+      0 4px 18px rgba(14, 116, 178, 0.12);
+  }
+
+  html.light .connection-status--idle .connection-status__icon-wrap {
+    background: rgba(255, 255, 255, 0.65);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25) inset;
+  }
+
+  html.light .connection-status--active {
+    color: #991b1b;
+    background: linear-gradient(135deg, rgba(254, 226, 226, 0.98), rgba(254, 202, 202, 0.92));
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.65) inset,
+      0 4px 20px rgba(220, 38, 38, 0.15);
+  }
+
+  html.light .connection-status--active .connection-status__icon-wrap {
+    color: #b91c1c;
+    background: rgba(255, 255, 255, 0.55);
+    box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.22) inset;
+  }
+
+  html.light .connection-status--active .connection-status__label {
+    color: #7f1d1d;
+  }
+
+  html.light .connection-status__time--warn {
+    @apply text-amber-700;
+  }
+
+  .modal-overlay {
+    @apply fixed inset-0 z-50 flex items-end justify-center p-4 backdrop-blur-sm sm:items-center;
+  }
+
+  html.dark .modal-overlay {
+    @apply bg-black/60;
+  }
+
+  html.light .modal-overlay {
+    @apply bg-stone-900/30;
+  }
+
+  .modal-panel {
+    @apply w-full max-w-sm rounded-2xl p-5 shadow-2xl;
+  }
+
+  html.dark .modal-panel {
+    @apply border border-gold/20 bg-[#0c0c0c];
+  }
+
+  html.light .modal-panel {
+    @apply border border-amber-200/70 bg-cream-panel shadow-glow-light;
+  }
+
+  .modal-action-btn {
+    @apply flex w-full items-center gap-3 rounded-xl border px-4 py-3.5 text-left text-sm font-medium transition-colors;
+  }
+
+  html.dark .modal-action-btn {
+    @apply border-white/10 bg-black/40 text-slate-100 hover:border-gold/25 hover:bg-black/55;
+  }
+
+  html.light .modal-action-btn {
+    @apply border-stone-200/90 bg-cream-50 text-stone-700 hover:border-amber-300/70 hover:bg-cream-100;
+  }
+
+  .modal-action-icon {
+    @apply flex h-9 w-9 shrink-0 items-center justify-center rounded-lg;
+  }
+
+  html.dark .modal-action-icon {
+    @apply bg-gold/15 text-gold;
+  }
+
+  html.light .modal-action-icon {
+    @apply bg-amber-100 text-amber-800;
+  }
+
+  html.light .panel-surface {
+    @apply rounded-2xl border border-stone-200/80 bg-cream-panel p-4 shadow-panel;
+  }
+
+  html.dark .panel-surface {
+    @apply rounded-2xl border border-gold/15 bg-black/30 p-4 shadow-sm;
+  }
+
+  html.light .input-surface {
+    @apply rounded-xl border border-stone-200/90 bg-cream-50 text-stone-800 placeholder:text-stone-400;
+  }
+
+  html.dark .input-surface {
+    @apply rounded-xl border border-white/10 bg-black/50 text-slate-200 placeholder:text-slate-600;
+  }
+
+  .power-button {
+    @apply relative flex h-52 w-52 items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform active:scale-[0.97] disabled:opacity-60;
+  }
+
+  .power-button__inner {
+    @apply relative z-10 flex flex-col items-center justify-center rounded-full;
+    width: 168px;
+    height: 168px;
+    color: #e2e8f0;
+    background: linear-gradient(145deg, rgba(20, 18, 16, 0.95), rgba(8, 8, 8, 0.98));
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.08),
+      0 8px 32px rgba(0, 0, 0, 0.45);
+  }
+
+  .power-button--on .power-button__inner {
+    color: #ffffff;
+    background: linear-gradient(145deg, rgba(6, 78, 59, 0.55), rgba(20, 18, 16, 0.92));
+    box-shadow:
+      0 0 0 1px rgba(212, 175, 55, 0.35),
+      0 0 36px rgba(34, 197, 94, 0.22),
+      0 0 64px rgba(212, 175, 55, 0.12);
+  }
+
+  .power-button__ring {
+    @apply absolute rounded-full border;
+    border-color: rgba(212, 175, 55, 0.28);
+    animation: power-pulse 2.5s ease-out infinite;
+  }
+
+  .power-button__ring--1 {
+    inset: 0;
+    animation-delay: 0s;
+  }
+
+  .power-button__ring--2 {
+    inset: -12px;
+    animation-delay: 0.8s;
+  }
+
+  .power-button__ring--3 {
+    inset: -24px;
+    animation-delay: 1.6s;
+  }
+
+  @keyframes power-pulse {
+    0% {
+      opacity: 0.55;
+      transform: scale(0.95);
+    }
+    70% {
+      opacity: 0;
+      transform: scale(1.08);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(1.08);
+    }
+  }
+
+  .add-key-button {
+    @apply flex h-52 w-52 flex-col items-center justify-center rounded-full transition-transform active:scale-[0.97] disabled:opacity-60;
+    color: #e2e8f0;
+    border: 1px solid rgba(212, 175, 55, 0.22);
+    background: linear-gradient(145deg, rgba(20, 18, 16, 0.88), rgba(8, 8, 8, 0.95));
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+  }
+
+  .add-key-button:hover {
+    border-color: rgba(212, 175, 55, 0.4);
+    background: linear-gradient(145deg, rgba(212, 175, 55, 0.12), rgba(8, 8, 8, 0.95));
+  }
+
+  .server-list-panel {
+    @apply rounded-2xl p-4 backdrop-blur-sm;
+  }
+
+  html.dark .server-list-panel {
+    @apply border border-gold/15 bg-black/30;
+  }
+
+  html.light .server-list-panel {
+    @apply border border-stone-200/80 bg-cream-panel/90 shadow-panel;
+  }
+
+  html.light .server-list-panel .server-item-active {
+    @apply bg-amber-50/90;
+  }
+
+  html.dark .server-list-panel .server-item-active {
+    @apply bg-gold/10;
+  }
+
+  html.light .power-button__inner {
+    color: #44403c;
+    background: linear-gradient(145deg, #fffdf9, #f8f2e8);
+    box-shadow:
+      0 0 0 1px rgba(212, 175, 55, 0.25),
+      0 8px 28px rgba(120, 90, 40, 0.1);
+  }
+
+  html.light .power-button--on .power-button__inner {
+    color: #ffffff;
+    background: linear-gradient(145deg, #059669, #047857);
+    box-shadow:
+      0 0 0 1px rgba(212, 175, 55, 0.35),
+      0 0 32px rgba(5, 150, 105, 0.28);
+  }
+
+  html.light .add-key-button {
+    color: #44403c;
+    border-color: rgba(212, 175, 55, 0.35);
+    background: linear-gradient(145deg, #fffdf9, #f8f2e8);
+  }
+
+  html.light .add-key-button:hover {
+    background: linear-gradient(145deg, #fef3c7, #f8f2e8);
+  }
+
+  html.light .text-on-surface {
+    @apply text-stone-800;
+  }
+
+  html.dark .text-on-surface {
+    @apply text-slate-100;
+  }
+
+  html.light .text-muted {
+    @apply text-stone-500;
+  }
+
+  html.dark .text-muted {
+    @apply text-slate-400;
+  }
+
+  .btn-gold {
+    @apply flex w-full items-center justify-center gap-2 rounded-xl border px-4 py-3 text-sm font-semibold transition-opacity hover:opacity-90 disabled:opacity-50;
+  }
+
+  html.dark .btn-gold {
+    @apply border-gold/35 bg-gold/15 text-gold;
+  }
+
+  html.light .btn-gold {
+    @apply border-amber-400/60 bg-amber-50 text-amber-900;
+  }
+
+  .rules-shell {
+    @apply relative isolate min-h-screen;
+  }
+
+  html.light .rules-shell {
+    background-color: #f8f2e8;
+    background-image:
+      radial-gradient(ellipse 85% 50% at 50% 0%, rgba(212, 175, 55, 0.12), transparent 55%),
+      linear-gradient(180deg, #fdfaf5 0%, #f8f2e8 100%);
+  }
+
+  html.dark .rules-shell {
+    background-color: #050204;
+    background-image:
+      radial-gradient(ellipse 90% 55% at 50% -5%, rgba(212, 175, 55, 0.08), transparent 55%),
+      linear-gradient(180deg, #050204 0%, #0a0a0a 100%);
+  }
+
+  .rules-tab {
+    @apply flex flex-1 flex-col items-center gap-0.5 rounded-xl px-2 py-2.5 text-center transition-all;
+  }
+
+  html.light .rules-tab {
+    @apply text-stone-500 hover:text-stone-700;
+  }
+
+  html.dark .rules-tab {
+    @apply text-slate-400 hover:text-slate-200;
+  }
+
+  html.light .rules-tab--active {
+    @apply bg-white text-amber-900 shadow-sm ring-1 ring-amber-200/80;
+  }
+
+  html.dark .rules-tab--active {
+    @apply bg-gold/20 text-gold ring-1 ring-gold/25;
+  }
+
+  .rules-field {
+    @apply flex flex-col overflow-hidden rounded-2xl;
+  }
+
+  html.light .rules-field {
+    @apply border border-stone-200/80 bg-cream-panel shadow-panel;
+  }
+
+  html.dark .rules-field {
+    @apply border border-gold/15 bg-black/30;
+  }
+
+  .rules-textarea {
+    @apply min-h-[148px] w-full resize-y border-0 bg-transparent px-3.5 py-3 font-mono text-[11px] leading-relaxed focus:outline-none focus:ring-0;
+  }
+
+  html.light .rules-textarea {
+    @apply text-stone-700 placeholder:text-stone-300;
+  }
+
+  html.dark .rules-textarea {
+    @apply text-slate-200 placeholder:text-slate-600;
+  }
+
+  .rules-select {
+    @apply w-full appearance-none rounded-xl border px-3.5 py-2.5 pr-10 text-sm transition-colors focus:outline-none focus:ring-2;
+  }
+
+  html.light .rules-select {
+    @apply border-stone-200/90 bg-cream-50 text-stone-800 focus:border-amber-300 focus:ring-amber-200/50;
+  }
+
+  html.dark .rules-select {
+    @apply border-white/10 bg-black/40 text-slate-100 focus:border-gold/35 focus:ring-gold/15;
+  }
+}
