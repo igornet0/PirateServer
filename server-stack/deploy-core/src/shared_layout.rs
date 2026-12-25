@@ -14,10 +14,30 @@ pub fn ensure_shared_dirs(project_root: &Path, manifest: &PirateManifest) -> std
         if t.is_empty() {
             continue;
         }
-        std::fs::create_dir_all(base.join(t))?;
+        let dir = base.join(t);
+        std::fs::create_dir_all(&dir)?;
+        chmod_shared_dir(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs)?;
+        chmod_shared_dir(&logs);
     }
     Ok(())
 }
+
+#[cfg(unix)]
+fn chmod_shared_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if path.is_dir() {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn chmod_shared_dir(_path: &Path) {}
 
 /// Symlink `releases/<ver>/<release_rel>` → `../../shared/<shared_name>` per `[update.shared].link_into_release`.
 pub fn apply_shared_links_into_release(

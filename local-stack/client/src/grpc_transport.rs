@@ -3,11 +3,48 @@
 use crate::catalog_transport;
 use crate::settings::BoardConfig;
 use crate::tls_profile::client_tls_config;
-use crate::transport_security::normalize_tls_sni;
+use crate::transport_security::{effective_tls_domain, normalize_tls_sni};
+use deploy_proto::DeployServiceClient;
 use std::time::Duration;
+use tonic::codegen::http::Uri;
 use tonic::metadata::{Ascii, MetadataValue};
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::Request;
+
+/// Authority-only URI for TCP/TLS connect; full URI kept for `with_origin` path prefix.
+fn grpc_connect_parts(endpoint: &str) -> Result<(String, Uri), String> {
+    let uri: Uri = endpoint
+        .trim()
+        .parse()
+        .map_err(|e: tonic::codegen::http::uri::InvalidUri| e.to_string())?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| "gRPC endpoint missing scheme (http:// or https://)".to_string())?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| "gRPC endpoint missing host".to_string())?;
+    Ok((format!("{scheme}://{authority}"), uri))
+}
+
+fn pairing_tls_config(host: &str) -> ClientTlsConfig {
+    ClientTlsConfig::new()
+        .with_native_roots()
+        .domain_name(host)
+}
+
+/// Build endpoint for connect: authority only + TLS when https (unlike bare `from_shared`).
+fn endpoint_for_connect(connect_base: &str, full_uri: &Uri) -> Result<Endpoint, String> {
+    let mut ep = Endpoint::from_shared(connect_base.to_string()).map_err(|e| e.to_string())?;
+    if connect_base.starts_with("https://") {
+        let host = full_uri
+            .host()
+            .ok_or_else(|| "https endpoint has no host for TLS SNI".to_string())?;
+        ep = ep
+            .tls_config(pairing_tls_config(host))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(ep)
+}
 
 fn scheme_host_port(endpoint: &str) -> Result<(bool, String, Option<u16>), String> {
     let e = endpoint.trim();
@@ -38,36 +75,49 @@ fn scheme_host_port(endpoint: &str) -> Result<(bool, String, Option<u16>), Strin
     Ok((https, rest.to_string(), None))
 }
 
+/// True when gRPC should use stealth `/catalog/{slug}/{item}` path on traffic host :443.
+pub fn uses_catalog_grpc_path(board: &BoardConfig) -> bool {
+    board.grpc_direct_tls_port.is_none()
+        && board.stealth_mode
+        && board
+            .catalog_name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+}
+
+/// gRPC URI for channel connect / `with_origin` (catalog path or direct :50051).
+pub fn grpc_endpoint_for_board(endpoint: &str, board: &BoardConfig) -> String {
+    if uses_catalog_grpc_path(board) {
+        catalog_transport::grpc_endpoint_with_catalog(endpoint, board)
+    } else {
+        endpoint.trim().trim_end_matches('/').to_string()
+    }
+}
+
 /// Cache key for pooled channels: endpoint + TLS parameters that affect the handshake.
 pub fn grpc_channel_cache_key(endpoint: &str, board: &BoardConfig) -> String {
-    let catalog_ep = catalog_transport::grpc_endpoint_with_catalog(endpoint, board);
+    let catalog_ep = grpc_endpoint_for_board(endpoint, board);
     format!(
-        "{}|p={}|sni={}|ka={:?}",
+        "{}|p={}|sni={}|ka={:?}|gp={:?}|bypass={:?}",
         catalog_ep.trim(),
         board.tls_profile.as_deref().unwrap_or(""),
         board
             .grpc_tls_sni
             .as_deref()
+            .or(board.grpc_tls_host.as_deref())
             .map(normalize_tls_sni)
             .filter(|s| !s.is_empty())
             .as_deref()
             .unwrap_or(""),
         board.grpc_keep_alive_interval_secs,
+        board.grpc_direct_tls_port,
+        board.grpc_bypass_ip,
     )
 }
 
 fn tls_domain_for_endpoint(endpoint: &str, board: &BoardConfig) -> Result<String, String> {
-    if let Some(s) = board.grpc_tls_sni.as_ref() {
-        let t = normalize_tls_sni(s);
-        if !t.is_empty() {
-            return Ok(t);
-        }
-    }
-    let (_, host, _) = scheme_host_port(endpoint)?;
-    if host.is_empty() {
-        return Err("endpoint has no host for TLS SNI".into());
-    }
-    Ok(host)
+    effective_tls_domain(board, endpoint)
 }
 
 /// Build a lazy `Channel` for the given gRPC endpoint and board TLS options.
@@ -86,17 +136,29 @@ pub fn endpoint_channel(endpoint: &str, board: &BoardConfig) -> Result<Channel, 
         }
     }
 
-    let e = catalog_transport::grpc_endpoint_with_catalog(endpoint, board).trim().to_string();
-    if e.is_empty() {
+    let full_ep = grpc_endpoint_for_board(endpoint, board);
+    if full_ep.is_empty() {
         return Err("empty gRPC endpoint".into());
     }
 
-    let (https, _, _) = scheme_host_port(&e)?;
-    if board.stealth_mode && !https {
+    let (mut connect_base, _full_uri) = grpc_connect_parts(&full_ep)?;
+    let (https, _, port) = scheme_host_port(&full_ep)?;
+    if let Some(ip) = board
+        .grpc_bypass_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let connect_port = port.unwrap_or(if https { 443 } else { 80 });
+        let scheme = if https { "https" } else { "http" };
+        connect_base = format!("{scheme}://{ip}:{connect_port}");
+    }
+
+    if board.stealth_mode && !https && uses_catalog_grpc_path(board) {
         return Err("stealth_mode requires https:// gRPC endpoint".into());
     }
 
-    let mut ep = Endpoint::from_shared(e.clone()).map_err(|x| x.to_string())?;
+    let mut ep = Endpoint::from_shared(connect_base).map_err(|x| x.to_string())?;
 
     if let Some(secs) = board.grpc_keep_alive_interval_secs {
         let d = Duration::from_secs(secs.max(1));
@@ -107,12 +169,33 @@ pub fn endpoint_channel(endpoint: &str, board: &BoardConfig) -> Result<Channel, 
     }
 
     if https {
-        let domain = tls_domain_for_endpoint(&e, board)?;
+        let domain = tls_domain_for_endpoint(&full_ep, board)?;
         let tls = client_tls_config(board).domain_name(domain);
         ep = ep.tls_config(tls).map_err(|x| x.to_string())?;
     }
 
     Ok(ep.connect_lazy())
+}
+
+/// Full gRPC URI including catalog path prefix (for `with_origin`).
+pub fn deploy_service_endpoint(endpoint: &str, board: &BoardConfig) -> String {
+    grpc_endpoint_for_board(endpoint, board).trim().to_string()
+}
+
+/// `DeployServiceClient::connect` / `new` drop URI path; nginx stealth on :443 needs it.
+pub fn deploy_service_client(
+    inner: Channel,
+    endpoint: &str,
+) -> Result<DeployServiceClient<Channel>, String> {
+    let uri: Uri = endpoint
+        .trim()
+        .parse()
+        .map_err(|e: tonic::codegen::http::uri::InvalidUri| e.to_string())?;
+    if uri.path() != "/" && !uri.path().is_empty() {
+        Ok(DeployServiceClient::with_origin(inner, uri))
+    } else {
+        Ok(DeployServiceClient::new(inner))
+    }
 }
 
 /// When `stealth_mode`, attach browser-like metadata (does not change `:authority`).

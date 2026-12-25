@@ -99,6 +99,13 @@ if [[ -f "$BIN_DIR/ingress-manager" ]]; then
   chmod 750 /etc/sing-box /etc/sing-box/certs 2>/dev/null || true
   chown root:pirate /etc/sing-box /etc/sing-box/certs 2>/dev/null || true
 fi
+if [[ -f "$BIN_DIR/ingress-stats-sync" ]]; then
+  echo "==> install ingress-stats-sync -> /usr/local/bin"
+  install -m 0755 "$BIN_DIR/ingress-stats-sync" /usr/local/bin/ingress-stats-sync
+  mkdir -p /var/lib/pirate
+  chmod 750 /var/lib/pirate 2>/dev/null || true
+  chown root:pirate /var/lib/pirate 2>/dev/null || true
+fi
 
 UI_SRC="$BUNDLE_ROOT/share/ui/dist"
 if [[ -f "$UI_SRC/index.html" ]]; then
@@ -114,7 +121,7 @@ fi
 
 SYSTEMD_SRC="$BUNDLE_ROOT/systemd"
 if [[ -d "$SYSTEMD_SRC" ]]; then
-  for u in deploy-server.service control-api.service pirate-host-agent.service pirate-stack-tun-api.service pirate-sing-box.service; do
+  for u in deploy-server.service control-api.service pirate-host-agent.service pirate-stack-tun-api.service pirate-sing-box.service pirate-ingress-stats.service pirate-ingress-stats.timer; do
     if [[ ! -f "$SYSTEMD_SRC/$u" ]]; then
       continue
     fi
@@ -124,9 +131,18 @@ if [[ -d "$SYSTEMD_SRC" ]]; then
     if [[ "$u" == "pirate-sing-box.service" ]] && [[ ! -f /usr/local/bin/ingress-manager ]]; then
       continue
     fi
+    if [[ "$u" == "pirate-ingress-stats.service" || "$u" == "pirate-ingress-stats.timer" ]] && [[ ! -f /usr/local/bin/ingress-stats-sync ]]; then
+      continue
+    fi
     install -m 0644 "$SYSTEMD_SRC/$u" "/etc/systemd/system/$u"
   done
   systemctl daemon-reload
+  if [[ -f /usr/local/bin/ingress-stats-sync ]] \
+    && [[ -f /etc/systemd/system/pirate-ingress-stats.service ]] \
+    && [[ -f /etc/systemd/system/pirate-ingress-stats.timer ]]; then
+    echo "==> ingress-stats-sync timer"
+    systemctl enable --now pirate-ingress-stats.timer 2>/dev/null || true
+  fi
 fi
 
 # First-time token + enable when the new bundle ships pirate-host-agent (OTA on hosts installed before host-agent existed).
@@ -174,6 +190,10 @@ if [[ -d "$LIB_SRC" ]]; then
   for _pf in "$LIB_SRC"/*.sh; do
     _bn="$(basename "$_pf")"
     install -m 0755 "$_pf" "/usr/local/lib/pirate/$_bn"
+  done
+  for _pf in "$LIB_SRC"/*.service "$LIB_SRC"/*.timer; do
+    _bn="$(basename "$_pf")"
+    install -m 0644 "$_pf" "/usr/local/lib/pirate/$_bn"
   done
   shopt -u nullglob
   if [[ -f "$LIB_SRC/$SUDOERS_FRAG_NAME" ]]; then

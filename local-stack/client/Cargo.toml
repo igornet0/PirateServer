@@ -1,6 +1,6 @@
 [package]
 name = "deploy-client"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 autobins = false
 
@@ -61,6 +61,7 @@ quinn = "0.11"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 webpki-roots = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 globset = "0.4"
 ipstack = "1.0.0"
 tun = { version = "0.8.10", features = ["async"] }

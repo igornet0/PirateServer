@@ -61,19 +61,32 @@ fn is_static_nginx_proxy(manifest: &PirateManifest) -> bool {
     t == "nginx-front" || t == "nginx-static"
 }
 
+/// Build `export KEY='value'` lines from dotenv file + `[env]` overrides (safe for POSIX sh).
+fn dotenv_export_block(release_dir: &Path, manifest: &PirateManifest) -> String {
+    let mut vars = load_dotenv(release_dir, manifest);
+    rewrite_deploy_log_env_vars(release_dir, &mut vars);
+    for (k, v) in &manifest.env {
+        vars.insert(k.clone(), v.clone());
+    }
+    let mut exports = String::new();
+    for (k, v) in vars {
+        let esc = shell_escape_single(&v);
+        exports.push_str(&format!("export {}={}\n", k, esc));
+    }
+    exports
+}
+
 /// Generate `run.sh` in release dir from manifest (POSIX sh).
 pub fn generate_run_sh(release_dir: &Path, manifest: &PirateManifest) -> std::io::Result<()> {
-    // Dotenv from packed `[project].env_path` (default `.env`), then `[env]` exports override.
-    let rel = manifest.project.effective_env_path_rel();
-    let dotenv_path_esc = shell_escape_single(&rel);
-    let dotenv_block = format!(
-        "if [ -f {p} ]; then\n  set -a\n  . {p}\n  set +a\nfi\n",
-        p = dotenv_path_esc
-    );
-    let mut exports = String::new();
-    for (k, v) in &manifest.env {
-        let esc = shell_escape_single(v);
-        exports.push_str(&format!("export {}={}\n", k, esc));
+    // Dotenv from packed `[project].env_path` via safe export lines (not shell `source`).
+    let mut exports = dotenv_export_block(release_dir, manifest);
+    let log_dir = default_release_log_dir(release_dir);
+    if let Ok(abs) = log_dir.canonicalize() {
+        let esc = shell_escape_single(&abs.display().to_string());
+        exports.push_str(&format!("export LOG_DIR={esc}\n"));
+        exports.push_str(&format!("export APP_LOG_DIR={esc}\n"));
+        exports.push_str(&format!("export SERVER__LOG__DIR={esc}\n"));
+        exports.push_str(&format!("export SERVER__LOGGING__DIRECTORY={esc}\n"));
     }
     let start = if manifest.start.cmd.is_empty() {
         if is_static_nginx_proxy(manifest) {
@@ -88,9 +101,8 @@ pub fn generate_run_sh(release_dir: &Path, manifest: &PirateManifest) -> std::io
         r#"#!/bin/sh
 set -e
 cd "$(dirname "$0")"
-{dotenv_block}{exports}exec sh -c {start_esc}
+{exports}exec sh -c {start_esc}
 "#,
-        dotenv_block = dotenv_block,
         exports = exports,
         start_esc = shell_escape_single(&start),
     );
@@ -108,6 +120,252 @@ cd "$(dirname "$0")"
 
 fn shell_escape_single(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(unix)]
+fn chmod_dir_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if path.is_dir() {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(mode);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn chmod_dir_mode(_path: &Path, _mode: u32) {}
+
+fn ensure_dir_writable(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    chmod_dir_mode(path, 0o755);
+    Ok(())
+}
+
+/// Paths apps commonly use for rolling log files (relative to `.release/` cwd).
+fn standard_runtime_dir_candidates(
+    project_root: &Path,
+    release_dir: &Path,
+    manifest: &PirateManifest,
+) -> Vec<std::path::PathBuf> {
+    let stage = release_dir.join(".release");
+    let shared = crate::shared_dir(project_root);
+    let mut out = vec![
+        release_dir.join("logs"),
+        project_root.join("logs"),
+        stage.join(".run"),
+        stage.join("logs"),
+        stage.join("logs").join("access"),
+        stage.join("log"),
+        stage.join("var").join("log"),
+        stage.join("data").join("logs"),
+        shared.join("data"),
+        shared.join("logs"),
+        shared.join("data").join("logs"),
+    ];
+    for name in &manifest.update.shared.paths {
+        let t = name.trim();
+        if t.is_empty() {
+            continue;
+        }
+        out.push(shared.join(t));
+        out.push(shared.join(t).join("logs"));
+        out.push(stage.join(t));
+        out.push(stage.join(t).join("logs"));
+    }
+    for spec in &manifest.update.shared.link_into_release {
+        if let Ok((release_rel, shared_name)) = crate::pirate_project::parse_shared_link_spec(spec) {
+            out.push(shared.join(&shared_name));
+            out.push(shared.join(&shared_name).join("logs"));
+            if let Some(parent) = release_dir.join(&release_rel).parent() {
+                out.push(parent.to_path_buf());
+            }
+            out.push(release_dir.join(&release_rel).join("logs"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn is_log_related_env_key(key: &str) -> bool {
+    is_log_directory_env_key(key)
+}
+
+/// Env keys whose value is a filesystem directory for log files (not URLs like OIDC__LOGOUT_URL).
+pub fn is_log_directory_env_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_uppercase();
+    if k == "LOG_DIR" || k == "APP_LOG_DIR" {
+        return true;
+    }
+    if k.ends_with("__DIR") && k.contains("LOG") {
+        return true;
+    }
+    false
+}
+
+fn project_root_from_release(release_dir: &Path) -> &Path {
+    release_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(release_dir)
+}
+
+/// Rewrite `/var/log/...` log dirs in packed env to a writable path under `.release/logs/access`.
+pub fn rewrite_absolute_log_dirs_in_env_file(
+    release_dir: &Path,
+    manifest: &PirateManifest,
+) -> std::io::Result<()> {
+    let Ok(path) = crate::pirate_project::resolve_project_env_join(release_dir, manifest) else {
+        return Ok(());
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let project_root = project_root_from_release(release_dir);
+    // Relative to `.release/` (auth_service cwd on Pirate deploy).
+    let fallback_s = "logs/access".to_string();
+    let mut changed = false;
+    let mut out = String::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if is_log_directory_env_key(k) {
+                let vtrim = v.trim().trim_matches('"');
+                let p = Path::new(vtrim);
+                if p.is_absolute() && !p.starts_with(project_root) {
+                    changed = true;
+                    out.push_str(&format!("{k}={fallback_s}\n"));
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if changed {
+        std::fs::write(&path, out)?;
+    }
+    Ok(())
+}
+
+/// Resolve a dotenv log path relative to app cwd (`.release/`), release root, or project root.
+fn resolve_env_log_dir(
+    value: &str,
+    stage: &Path,
+    release_dir: &Path,
+    _project_root: &Path,
+) -> Option<PathBuf> {
+    let v = value.trim().trim_matches('"').trim();
+    if v.is_empty() {
+        return None;
+    }
+    let path = Path::new(v);
+    let dir = if v.ends_with(".log")
+        || v.ends_with(".json")
+        || v.ends_with(".txt")
+    {
+        path.parent().filter(|p| !p.as_os_str().is_empty())?.to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    if dir.is_absolute() {
+        return Some(dir);
+    }
+    if v.starts_with("../") {
+        let rest = v.strip_prefix("../").unwrap_or(v);
+        let rest_path = Path::new(rest);
+        let rest_dir = if rest.ends_with(".log") {
+            rest_path.parent().filter(|p| !p.as_os_str().is_empty())?.to_path_buf()
+        } else {
+            rest_path.to_path_buf()
+        };
+        return Some(release_dir.join(rest_dir));
+    }
+    if v.starts_with("./") {
+        return Some(stage.join(
+            dir.strip_prefix("./").unwrap_or(dir.as_path()),
+        ));
+    }
+    // Bare relative name: prefer `.release/` (auth_service cwd), then release root.
+    Some(stage.join(&dir))
+}
+
+/// Extra log directories referenced in packed `[project].env_path`.
+pub fn log_dir_candidates_from_env(
+    release_dir: &Path,
+    manifest: &PirateManifest,
+) -> Vec<PathBuf> {
+    let project_root = release_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(release_dir);
+    let stage = release_dir.join(".release");
+    let mut out = Vec::new();
+    for (k, v) in load_dotenv(release_dir, manifest) {
+        if !is_log_related_env_key(&k) {
+            continue;
+        }
+        if let Some(dir) = resolve_env_log_dir(&v, &stage, release_dir, project_root) {
+            out.push(dir);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Create runtime directories apps typically write logs/state into (`.release/.run`, `shared/data`, etc.).
+pub fn ensure_runtime_writable_dirs(
+    project_root: &Path,
+    release_dir: &Path,
+    manifest: &PirateManifest,
+) -> std::io::Result<()> {
+    let stage = release_dir.join(".release");
+    if stage.is_dir() {
+        chmod_dir_mode(&stage, 0o755);
+    }
+    let mut paths = standard_runtime_dir_candidates(project_root, release_dir, manifest);
+    paths.extend(log_dir_candidates_from_env(release_dir, manifest));
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        // Only auto-create dirs inside the deploy project tree (skip /var/log etc.).
+        if path.is_absolute() && !path.starts_with(project_root) {
+            continue;
+        }
+        ensure_dir_writable(&path)?;
+    }
+    Ok(())
+}
+
+/// Absolute `.release/logs/access` for access / rolling log files on Pirate deploy hosts.
+pub fn default_access_log_dir(release_dir: &Path) -> PathBuf {
+    release_dir.join(".release").join("logs").join("access")
+}
+
+fn rewrite_deploy_log_env_vars(release_dir: &Path, vars: &mut BTreeMap<String, String>) {
+    let project_root = project_root_from_release(release_dir);
+    let fallback = default_access_log_dir(release_dir);
+    let fallback = fallback.canonicalize().unwrap_or(fallback);
+    let fallback_s = fallback.display().to_string();
+    let keys: Vec<String> = vars.keys().cloned().collect();
+    for k in keys {
+        if !is_log_directory_env_key(&k) {
+            continue;
+        }
+        let v = vars.get(&k).cloned().unwrap_or_default();
+        let vtrim = v.trim();
+        let p = Path::new(vtrim);
+        if p.is_absolute() && !p.starts_with(project_root) {
+            vars.insert(k, fallback_s.clone());
+        }
+    }
+}
+
+/// Absolute `.release/logs` for generated wrapper exports (inherits into `[start].cmd`).
+pub fn default_release_log_dir(release_dir: &Path) -> PathBuf {
+    release_dir.join(".release").join("logs")
 }
 
 /// Default timeout for `[stop].cmd` and similar one-shot manifest commands.
@@ -528,6 +786,142 @@ pub fn health_url_from_manifest(manifest: &PirateManifest) -> String {
     format!("http://127.0.0.1:{}{}", port, path)
 }
 
+/// Whether PID is alive (Unix: `kill -0`).
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn read_pid_from_file(path: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let pid_str = raw.trim();
+    if pid_str.is_empty() {
+        return None;
+    }
+    pid_str.parse().ok().filter(|&p| p > 0)
+}
+
+fn daemon_pid_file_dirs(release_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        release_dir.join(".release").join(".run"),
+        release_dir.join(".run"),
+    ]
+}
+
+/// First alive PID from `*.pid` files under `.release/.run` or `.run`.
+pub fn detect_alive_daemon_pid(release_dir: &Path) -> Option<u32> {
+    for dir in daemon_pid_file_dirs(release_dir) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("pid") {
+                continue;
+            }
+            if let Some(pid) = read_pid_from_file(&path) {
+                if is_process_alive(pid) {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn app_health_check_ok(release_dir: &Path) -> bool {
+    let manifest_path = release_dir.join("pirate.toml");
+    let Ok(manifest) = PirateManifest::read_file(&manifest_path) else {
+        return false;
+    };
+    if manifest.health.port == 0 {
+        return false;
+    }
+    let url = health_url_from_manifest(&manifest);
+    let timeout_ms = manifest.health.timeout_ms.max(500);
+    http_health_check(&url, Duration::from_millis(timeout_ms))
+}
+
+/// Kill processes recorded in `.release/.run/*.pid` (daemon-style `[start].cmd`).
+pub fn kill_deploy_daemon_pids(release_dir: &Path) -> Vec<u32> {
+    let mut targeted = Vec::new();
+    for dir in daemon_pid_file_dirs(release_dir) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("pid") {
+                continue;
+            }
+            if let Some(pid) = read_pid_from_file(&path) {
+                targeted.push(pid);
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    targeted.sort_unstable();
+    targeted.dedup();
+    for pid in &targeted {
+        if is_process_alive(*pid) {
+            signal_pid(*pid, "-TERM");
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    for pid in &targeted {
+        if is_process_alive(*pid) {
+            signal_pid(*pid, "-KILL");
+        }
+    }
+    targeted
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: u32, sig: &str) {
+    let _ = std::process::Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn signal_pid(_pid: u32, _sig: &str) {}
+
+/// Outcome when the managed wrapper exited but the app may daemonize (e.g. `run.sh start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppRuntimeProbe {
+    Stopped,
+    Running { pid: Option<u32> },
+}
+
+/// Detect daemonized app after one-shot `[start].cmd` (pid files, then manifest health TCP).
+pub fn probe_deployed_app_runtime(release_dir: &Path) -> AppRuntimeProbe {
+    if let Some(pid) = detect_alive_daemon_pid(release_dir) {
+        return AppRuntimeProbe::Running { pid: Some(pid) };
+    }
+    if app_health_check_ok(release_dir) {
+        return AppRuntimeProbe::Running { pid: None };
+    }
+    AppRuntimeProbe::Stopped
+}
+
 fn release_layout(release_dir: &Path) -> std::io::Result<(&Path, &str)> {
     let project_root = release_dir.parent().and_then(|p| p.parent()).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid release_dir layout")
@@ -654,14 +1048,16 @@ pub fn apply_sidecar_manifest(
     manifest: &PirateManifest,
 ) -> std::io::Result<Option<NginxSnippetWriteResult>> {
     apply_release_env_substitution(release_dir, manifest)?;
-    generate_run_sh(release_dir, manifest)?;
+    rewrite_absolute_log_dirs_in_env_file(release_dir, manifest)?;
     apply_release_env_link(release_dir, manifest)?;
-    ensure_manifest_in_release(release_dir, manifest)?;
-    let root = release_dir
+    let project_root = release_dir
         .parent()
         .and_then(|p| p.parent())
         .unwrap_or(release_dir);
-    let _ = write_service_compose(root, manifest);
+    ensure_runtime_writable_dirs(project_root, release_dir, manifest)?;
+    generate_run_sh(release_dir, manifest)?;
+    ensure_manifest_in_release(release_dir, manifest)?;
+    let _ = write_service_compose(project_root, manifest);
     write_nginx_snippet(release_dir, manifest)
 }
 
@@ -755,6 +1151,117 @@ nginx_conf_path = "./pirate-nginx-snippet.conf"
         generate_run_sh(&release_dir, &m).unwrap();
         let run = std::fs::read_to_string(release_dir.join("run.sh")).unwrap();
         assert!(run.contains("sleep 3600"));
+        let _ = std::fs::remove_dir_all(&release_dir);
+    }
+
+    #[test]
+    fn generate_run_sh_exports_dotenv_without_shell_source() {
+        let pid = std::process::id();
+        let release_dir = std::env::temp_dir().join(format!("deploy-core-runsh-dotenv-{pid}"));
+        let _ = std::fs::remove_dir_all(&release_dir);
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::write(
+            release_dir.join(".env.prod"),
+            "JWT_PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nDATABASE__URL=postgres://x\n",
+        )
+        .unwrap();
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "AuthService"
+env_path = "./.env.prod"
+[start]
+cmd = "cd .release && ./run.sh start"
+"#,
+        )
+        .expect("parse");
+        generate_run_sh(&release_dir, &m).unwrap();
+        let run = std::fs::read_to_string(release_dir.join("run.sh")).unwrap();
+        assert!(!run.contains(". ./.env.prod"));
+        assert!(!run.contains("set -a"));
+        assert!(run.contains("export JWT_PRIVATE_KEY='-----BEGIN PRIVATE KEY-----'"));
+        assert!(run.contains("export DATABASE__URL='postgres://x'"));
+        let _ = std::fs::remove_dir_all(&release_dir);
+    }
+
+    #[test]
+    fn generate_run_sh_exports_log_dir_for_start_cmd() {
+        let pid = std::process::id();
+        let release_dir = std::env::temp_dir().join(format!("deploy-core-runsh-logdir-{pid}"));
+        let _ = std::fs::remove_dir_all(&release_dir);
+        std::fs::create_dir_all(release_dir.join(".release").join("logs")).unwrap();
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+[start]
+cmd = "cd .release && ./run.sh start"
+"#,
+        )
+        .expect("parse");
+        generate_run_sh(&release_dir, &m).unwrap();
+        let run = std::fs::read_to_string(release_dir.join("run.sh")).unwrap();
+        assert!(run.contains("export LOG_DIR='"));
+        assert!(run.contains("/.release/logs'"));
+        let _ = std::fs::remove_dir_all(&release_dir);
+    }
+
+    #[test]
+    fn generate_run_sh_env_section_overrides_dotenv() {
+        let pid = std::process::id();
+        let release_dir = std::env::temp_dir().join(format!("deploy-core-runsh-env-{pid}"));
+        let _ = std::fs::remove_dir_all(&release_dir);
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::write(release_dir.join(".env"), "NODE_ENV=development\n").unwrap();
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+[start]
+cmd = "echo ok"
+[env]
+NODE_ENV = "production"
+"#,
+        )
+        .expect("parse");
+        generate_run_sh(&release_dir, &m).unwrap();
+        let run = std::fs::read_to_string(release_dir.join("run.sh")).unwrap();
+        assert!(run.contains("export NODE_ENV='production'"));
+        let _ = std::fs::remove_dir_all(&release_dir);
+    }
+
+    #[test]
+    fn generate_run_sh_executes_with_pem_dotenv() {
+        let pid = std::process::id();
+        let release_dir = std::env::temp_dir().join(format!("deploy-core-runsh-exec-{pid}"));
+        let _ = std::fs::remove_dir_all(&release_dir);
+        std::fs::create_dir_all(&release_dir).unwrap();
+        std::fs::write(
+            release_dir.join(".env.prod"),
+            "JWT_PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nFLAG=1\n",
+        )
+        .unwrap();
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "AuthService"
+env_path = "./.env.prod"
+[start]
+cmd = "echo started"
+"#,
+        )
+        .expect("parse");
+        generate_run_sh(&release_dir, &m).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(release_dir.join("run.sh"))
+            .output()
+            .expect("run generated run.sh");
+        assert!(
+            out.status.success(),
+            "run.sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("started"));
         let _ = std::fs::remove_dir_all(&release_dir);
     }
 
@@ -988,6 +1495,109 @@ name = "x"
             assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
             assert_eq!(std::fs::read_to_string(&link).unwrap(), expected);
         }
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn ensure_runtime_writable_dirs_creates_release_logs() {
+        let pid = std::process::id();
+        let project_root =
+            std::env::temp_dir().join(format!("deploy-core-runtime-dirs-{pid}"));
+        let _ = std::fs::remove_dir_all(&project_root);
+        let release_dir = project_root.join("releases").join("0.1.1");
+        std::fs::create_dir_all(release_dir.join(".release")).unwrap();
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "AuthService"
+[build]
+output_path = ".release"
+[update.shared]
+paths = ["data"]
+link_into_release = [".release/data:data"]
+"#,
+        )
+        .expect("parse");
+        ensure_runtime_writable_dirs(&project_root, &release_dir, &m).unwrap();
+        let logs = release_dir.join(".release").join("logs");
+        assert!(logs.is_dir());
+        let probe = logs.join("probe");
+        std::fs::write(&probe, b"x").unwrap();
+        let _ = std::fs::remove_file(probe);
+        let shared_data = project_root.join("shared").join("data");
+        assert!(shared_data.is_dir());
+        let probe2 = shared_data.join("probe");
+        std::fs::write(&probe2, b"x").unwrap();
+        let _ = std::fs::remove_file(probe2);
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn detect_alive_daemon_pid_reads_backend_pid_file() {
+        let pid = std::process::id();
+        let project_root = std::env::temp_dir().join(format!("deploy-core-daemon-pid-{pid}"));
+        let _ = std::fs::remove_dir_all(&project_root);
+        let release_dir = project_root.join("releases").join("0.1.1");
+        let run_dir = release_dir.join(".release").join(".run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("backend.pid"), format!("{pid}\n")).unwrap();
+        assert_eq!(detect_alive_daemon_pid(&release_dir), Some(pid));
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn rewrite_absolute_log_dirs_in_env_file_rewrites_access_log_dir() {
+        let pid = std::process::id();
+        let project_root = std::env::temp_dir().join(format!("deploy-core-rewrite-env-{pid}"));
+        let _ = std::fs::remove_dir_all(&project_root);
+        let release_dir = project_root.join("releases").join("0.1.1");
+        std::fs::create_dir_all(release_dir.join(".release")).unwrap();
+        std::fs::write(
+            release_dir.join(".env.prod"),
+            "ACCESS_LOG__ENABLED=true\nACCESS_LOG__DIR=/var/log/authservice\n",
+        )
+        .unwrap();
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+env_path = "./.env.prod"
+"#,
+        )
+        .expect("parse");
+        rewrite_absolute_log_dirs_in_env_file(&release_dir, &m).unwrap();
+        let out = std::fs::read_to_string(release_dir.join(".env.prod")).unwrap();
+        assert!(out.contains("ACCESS_LOG__DIR=logs/access"));
+        assert!(!out.contains("/var/log/authservice"));
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
+
+    #[test]
+    fn log_dir_candidates_from_env_parses_server_log_dir() {
+        let pid = std::process::id();
+        let project_root = std::env::temp_dir().join(format!("deploy-core-log-env-{pid}"));
+        let _ = std::fs::remove_dir_all(&project_root);
+        let release_dir = project_root.join("releases").join("0.1.1");
+        std::fs::create_dir_all(release_dir.join(".release")).unwrap();
+        std::fs::write(
+            release_dir.join(".env.prod"),
+            "SERVER__LOG__DIR=logs\nSERVER__LOG__FILE=logs/app.log\n",
+        )
+        .unwrap();
+        let m = PirateManifest::parse(
+            r#"
+[project]
+name = "x"
+env_path = "./.env.prod"
+"#,
+        )
+        .expect("parse");
+        let dirs = log_dir_candidates_from_env(&release_dir, &m);
+        assert!(
+            dirs.iter().any(|p| p.ends_with(".release/logs")),
+            "dirs: {:?}",
+            dirs
+        );
         let _ = std::fs::remove_dir_all(&project_root);
     }
 }

@@ -93,6 +93,13 @@ def clamp_int(x, lo, hi, dflt):
         v = dflt
     return max(lo, min(hi, v))
 
+def nginx_rate(rps: float) -> str:
+    r = float(rps)
+    if abs(r - round(r)) < 1e-6:
+        return "%dr/s" % max(1, int(round(r)))
+    rpm = max(1, int(round(r * 60)))
+    return "%dr/m" % rpm
+
 host = load_host()
 enabled = bool(host.get("enabled"))
 agg = bool(host.get("aggressive"))
@@ -130,16 +137,16 @@ if projects_dir.is_dir():
 
 lines_z = [
     "# PIRATE_ANTIDDOS generated — do not edit by hand",
-    "limit_req_zone $binary_remote_addr zone=pirate_rl_main:10m rate=%sr/s;" % rps,
-    "limit_conn_zone $binary_remote_addr zone=pirate_conn_main:10m;",
+    "limit_req_zone \$binary_remote_addr zone=pirate_rl_main:10m rate=%s;" % nginx_rate(rps),
+    "limit_conn_zone \$binary_remote_addr zone=pirate_conn_main:10m;",
 ]
 for sl, prps, _, _ in proj_cfgs:
     lines_z.append(
-        "limit_req_zone $binary_remote_addr zone=pirate_rl_prj_%s:10m rate=%sr/s;"
-        % (sl, prps)
+        "limit_req_zone \$binary_remote_addr zone=pirate_rl_prj_%s:10m rate=%s;"
+        % (sl, nginx_rate(prps))
     )
     lines_z.append(
-        "limit_conn_zone $binary_remote_addr zone=pirate_conn_prj_%s:10m;" % sl
+        "limit_conn_zone \$binary_remote_addr zone=pirate_conn_prj_%s:10m;" % sl
     )
 
 if not enabled:
@@ -167,6 +174,7 @@ net.ipv4.tcp_max_syn_backlog = 8192
 """
 else:
     sysctl_txt = "# PIRATE_ANTIDDOS disabled\n"
+Path(sysctl_path).parent.mkdir(parents=True, exist_ok=True)
 Path(sysctl_path).write_text(sysctl_txt, encoding="utf-8")
 
 # Patch nginx site: include snippet
@@ -205,6 +213,7 @@ PY
 
 touch /var/log/nginx/pirate-antiddos-error.log
 chown www-data:adm /var/log/nginx/pirate-antiddos-error.log 2>/dev/null || chmod 0644 /var/log/nginx/pirate-antiddos-error.log 2>/dev/null || true
+chown -R deploy:deploy "${STATE_DIR}" 2>/dev/null || chown -R 1000:1000 "${STATE_DIR}" 2>/dev/null || true
 
 # Sub-scripts (1 = host antiddos on; each script reads sub-switches from json)
 SUB=0
@@ -217,7 +226,11 @@ bash "$F2B_SCRIPT" "$SUB" "$HOST_JSON" || true
 
 if command -v nginx >/dev/null 2>&1; then
   nginx -t
-  systemctl reload nginx
+  if systemctl is-active --quiet nginx 2>/dev/null; then
+    systemctl reload nginx
+  elif nginx -s reload 2>/dev/null; then
+    :
+  fi
 fi
 
 sysctl --system >/dev/null 2>&1 || true

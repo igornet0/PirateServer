@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "deploy-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-stream",
  "clap",
@@ -1627,6 +1627,7 @@ dependencies = [
  "sysinfo 0.32.1",
  "tar",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tun",
@@ -3493,9 +3494,11 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "deploy-core",
  "deploy-db",
  "hex",
  "rand_core 0.6.4",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",

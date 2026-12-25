@@ -1,0 +1,67 @@
+# Merge with tests/docker/docker-compose.test.yml (+ optional docker-compose.anti-ddos.yml).
+# Enables real Anti-DDoS (nginx limit_req + nft) in Docker with shared volumes between nginx and control-api.
+#
+# Usage:
+#   ./scripts/verify-antiddos-docker.sh
+# Or manually:
+#   docker compose -f tests/docker/docker-compose.test.yml \
+#     -f tests/docker/docker-compose.anti-ddos.yml \
+#     -f tests/docker/docker-compose.antiddos-e2e.yml \
+#     -p pirateserver-antiddos-e2e up -d --build
+
+services:
+  control-api:
+    build:
+      context: ../..
+      target: runtime-antiddos-e2e
+    image: pirate-test-runtime-antiddos-e2e
+    volumes:
+      - antiddos-state:/var/lib/pirate/antiddos
+      - nginx-conf-d:/etc/nginx/conf.d
+      - nginx-snippets:/etc/nginx/snippets
+      - nginx-logs:/var/log/nginx
+      - ../../server-stack/deploy/ubuntu/pirate-antiddos-apply.sh:/usr/local/lib/pirate/pirate-antiddos-apply.sh:ro
+      - ../../server-stack/deploy/ubuntu/pirate-antiddos-firewall.sh:/usr/local/lib/pirate/pirate-antiddos-firewall.sh:ro
+      - ../../server-stack/deploy/ubuntu/pirate-antiddos-fail2ban.sh:/usr/local/lib/pirate/pirate-antiddos-fail2ban.sh:ro
+    environment:
+      CONTROL_API_ANTIDDOS_STATE_DIR: /var/lib/pirate/antiddos
+      CONTROL_API_ANTIDDOS_APPLY_SCRIPT: /usr/local/lib/pirate/pirate-antiddos-apply.sh
+      CONTROL_API_ANTIDDOS_LIMIT_LOG: /var/log/nginx/pirate-antiddos-error.log
+      CONTROL_API_NGINX_SITE_PATH: /etc/nginx/conf.d/pirate-server.conf
+
+  nginx:
+    build:
+      context: ../..
+      target: nginx-antiddos-e2e
+    image: pirate-test-nginx-antiddos
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - antiddos-state:/var/lib/pirate/antiddos
+      - nginx-conf-d:/etc/nginx/conf.d
+      - nginx-snippets:/etc/nginx/snippets
+      - nginx-logs:/var/log/nginx
+      - ../../server-stack/deploy/ubuntu/pirate-antiddos-apply.sh:/usr/local/lib/pirate/pirate-antiddos-apply.sh:ro
+      - ../../server-stack/deploy/ubuntu/pirate-antiddos-firewall.sh:/usr/local/lib/pirate/pirate-antiddos-firewall.sh:ro
+      - ../../server-stack/deploy/ubuntu/pirate-antiddos-fail2ban.sh:/usr/local/lib/pirate/pirate-antiddos-fail2ban.sh:ro
+    environment:
+      ANTIDDOS_AUTO_ENABLE: "1"
+      NGINX_SITE: /etc/nginx/conf.d/pirate-server.conf
+
+  anti-ddos-runner:
+    environment:
+      URL: http://nginx:80
+      BURST_N: ${BURST_N:-800}
+      BURST_CONC: ${BURST_CONC:-80}
+      CONSTANT_RPS: ${CONSTANT_RPS:-30}
+      DURATION_SEC: ${DURATION_SEC:-20}
+      HIGH_CONCURRENCY: ${HIGH_CONCURRENCY:-120}
+      HIGH_DURATION_SEC: ${HIGH_DURATION_SEC:-15}
+      SKIP_SLOW: "1"
+      EXPECT_RATE_LIMIT: "1"
+
+volumes:
+  antiddos-state:
+  nginx-conf-d:
+  nginx-snippets:
+  nginx-logs:

@@ -2,7 +2,9 @@
 
 use crate::ops::validate_version as validate_version_label;
 use deploy_core::host_service_requirements::required_host_service_ids;
-use deploy_core::manifest_diagnose::{diagnose_manifest, network_access_summary};
+use deploy_core::manifest_diagnose::{
+    diagnose_manifest, diagnose_service_commands, network_access_summary,
+};
 use deploy_core::pirate_project::PirateManifest;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -100,6 +102,62 @@ pub fn suggest_control_api_from_grpc(endpoint: &str) -> Option<String> {
         format!("http://{host_part}:8080")
     };
     Some(out)
+}
+
+fn push_service_command_checks(
+    checks: &mut Vec<PreflightItem>,
+    project_dir: &Path,
+    manifest: &PirateManifest,
+) {
+    let issues = diagnose_service_commands(project_dir, manifest);
+    if issues.is_empty() {
+        let start = manifest.start.cmd.trim();
+        let detail = if start.is_empty() {
+            "Static nginx-front: empty [start].cmd is OK.".to_string()
+        } else {
+            format!("Start: `{start}`")
+        };
+        checks.push(PreflightItem {
+            id: "service_commands",
+            ok: true,
+            title: "Service commands".to_string(),
+            detail,
+            hint: None,
+            field: None,
+            fix_id: None,
+            fix_label: None,
+        });
+        return;
+    }
+
+    let blocking: Vec<_> = issues.iter().filter(|i| i.blocking).collect();
+    if blocking.is_empty() {
+        let warnings: Vec<String> = issues.iter().map(|i| i.message.clone()).collect();
+        checks.push(PreflightItem {
+            id: "service_commands",
+            ok: true,
+            title: "Service commands".to_string(),
+            detail: format!("Warnings: {}", warnings.join("; ")),
+            hint: issues.first().map(|i| i.hint.clone()),
+            field: issues.first().map(|i| i.field.clone()),
+            fix_id: None,
+            fix_label: None,
+        });
+        return;
+    }
+
+    for issue in blocking {
+        checks.push(PreflightItem {
+            id: "service_commands",
+            ok: false,
+            title: "Service commands".to_string(),
+            detail: issue.message.clone(),
+            hint: Some(issue.hint.clone()),
+            field: Some(issue.field.clone()),
+            fix_id: None,
+            fix_label: None,
+        });
+    }
 }
 
 fn push_network_checks(checks: &mut Vec<PreflightItem>, manifest: &PirateManifest) {
@@ -327,6 +385,7 @@ pub fn run_projects_preflight(
                 match PirateManifest::read_file(&pirate) {
                     Ok(manifest) => {
                         push_network_checks(&mut checks, &manifest);
+                        push_service_command_checks(&mut checks, &p, &manifest);
 
                         let outputs = manifest.release_output_paths();
                         if outputs.is_empty() {

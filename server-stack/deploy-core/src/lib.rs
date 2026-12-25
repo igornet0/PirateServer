@@ -314,9 +314,75 @@ pub fn refresh_process_state(st: &mut AppState) {
     }
 }
 
+/// Like [`refresh_process_state`], but also detects daemonized apps (pid files / health port).
+pub fn refresh_deploy_process_state(st: &mut AppState, project_root: &Path) {
+    refresh_process_state(st);
+
+    if st.current_version.is_empty() {
+        if let Some(v) = read_current_version_from_symlink(project_root) {
+            st.current_version = v;
+        }
+    }
+
+    if st.child.is_some() {
+        return;
+    }
+
+    if st.current_version.is_empty() {
+        if st.state != "error" {
+            st.state = "stopped".to_string();
+        }
+        return;
+    }
+
+    if st.state == "error" {
+        return;
+    }
+
+    let release_dir = release_dir_for_version(project_root, &st.current_version);
+    match process_manager::probe_deployed_app_runtime(&release_dir) {
+        process_manager::AppRuntimeProbe::Running { pid } => {
+            st.state = "running".to_string();
+            st.last_error = None;
+            let mut rs = process_manager::read_runtime_state(project_root).unwrap_or_default();
+            rs.status = "running".to_string();
+            rs.release_version = st.current_version.clone();
+            if let Some(pid) = pid {
+                rs.pid = Some(pid);
+            }
+            let _ = process_manager::write_runtime_state(project_root, &rs);
+        }
+        process_manager::AppRuntimeProbe::Stopped => {
+            st.state = "stopped".to_string();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_deploy_process_state_detects_daemon_after_wrapper_exit() {
+        let pid = std::process::id();
+        let project_root = std::env::temp_dir().join(format!("deploy-core-refresh-daemon-{pid}"));
+        let _ = std::fs::remove_dir_all(&project_root);
+        let release_dir = project_root.join("releases").join("0.1.1");
+        let run_dir = release_dir.join(".release").join(".run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("backend.pid"), format!("{pid}\n")).unwrap();
+        std::fs::create_dir_all(project_root.join("current")).ok();
+        // symlink current -> 0.1.1 would need unix; set version directly
+        let mut st = AppState {
+            child: None,
+            current_version: "0.1.1".to_string(),
+            state: "stopped".to_string(),
+            last_error: None,
+        };
+        refresh_deploy_process_state(&mut st, &project_root);
+        assert_eq!(st.state, "running");
+        let _ = std::fs::remove_dir_all(&project_root);
+    }
 
     #[test]
     fn idle_stack_status_label_is_not_valid_app_version() {

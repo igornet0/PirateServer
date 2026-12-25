@@ -334,6 +334,28 @@ export function ProjectsPanel({
   const [envFilePath, setEnvFilePath] = useState("");
   const [envSaving, setEnvSaving] = useState(false);
   const [envError, setEnvError] = useState<string | null>(null);
+  const [serviceCommandsOpen, setServiceCommandsOpen] = useState(false);
+  const [serviceCommands, setServiceCommands] = useState({
+    buildCmd: "",
+    buildOutputPath: "",
+    testCmd: "",
+    startCmd: "",
+    stopCmd: "",
+    updateCmd: "",
+    updateOutputPath: "",
+    envPath: "",
+    envLink: "",
+    updateStrategy: "",
+    carryPaths: [] as string[],
+    carryOverwrite: false,
+    sharedPaths: [] as string[],
+    sharedLinkIntoRelease: [] as string[],
+  });
+  const [serviceCommandsSaving, setServiceCommandsSaving] = useState(false);
+  const [serviceCommandsError, setServiceCommandsError] = useState<string | null>(null);
+  const [runShPreviewOpen, setRunShPreviewOpen] = useState(false);
+  const [runShPreviewContent, setRunShPreviewContent] = useState("");
+  const [runShPreviewLoading, setRunShPreviewLoading] = useState(false);
   const [controlApiBase, setControlApiBase] = useState<string | null>(null);
   const nginxModalLocalRefreshDoneRef = useRef(false);
   const [serverNginxContent, setServerNginxContent] = useState<string | null>(null);
@@ -742,6 +764,82 @@ export function ProjectsPanel({
       })
       .catch((e) => setEnvError(String(e)));
   }, [envEditorOpen, deployDir]);
+
+  useEffect(() => {
+    if (!serviceCommandsOpen || !deployDir?.trim()) return;
+    setServiceCommandsError(null);
+    invoke<{
+      buildCmd: string;
+      buildOutputPath: string;
+      testCmd: string;
+      startCmd: string;
+      stopCmd: string;
+      updateCmd: string;
+      updateOutputPath: string;
+      envPath: string;
+      envLink: string;
+      updateStrategy?: string;
+      carryPaths?: string[];
+      carryOverwrite?: boolean;
+      sharedPaths?: string[];
+      sharedLinkIntoRelease?: string[];
+    }>("read_project_service_commands", { directory: deployDir })
+      .then((v) =>
+        setServiceCommands({
+          buildCmd: v.buildCmd ?? "",
+          buildOutputPath: v.buildOutputPath ?? "",
+          testCmd: v.testCmd ?? "",
+          startCmd: v.startCmd ?? "",
+          stopCmd: v.stopCmd ?? "",
+          updateCmd: v.updateCmd ?? "",
+          updateOutputPath: v.updateOutputPath ?? "",
+          envPath: v.envPath ?? "",
+          envLink: v.envLink ?? "",
+          updateStrategy: v.updateStrategy ?? "",
+          carryPaths: v.carryPaths ?? [],
+          carryOverwrite: Boolean(v.carryOverwrite),
+          sharedPaths: v.sharedPaths ?? [],
+          sharedLinkIntoRelease: v.sharedLinkIntoRelease ?? [],
+        }),
+      )
+      .catch((e) => setServiceCommandsError(String(e)));
+  }, [serviceCommandsOpen, deployDir]);
+
+  async function saveServiceCommands() {
+    if (!deployDir?.trim()) return;
+    setServiceCommandsSaving(true);
+    setServiceCommandsError(null);
+    try {
+      await invoke("save_project_service_commands", {
+        directory: deployDir,
+        input: serviceCommands,
+      });
+      setServiceCommandsOpen(false);
+      toast.success(tr("Команды сохранены", "Commands saved"));
+      await runPreflight();
+    } catch (e) {
+      setServiceCommandsError(String(e));
+    } finally {
+      setServiceCommandsSaving(false);
+    }
+  }
+
+  async function previewRunSh() {
+    if (!deployDir?.trim()) return;
+    setRunShPreviewLoading(true);
+    setServiceCommandsError(null);
+    try {
+      const r = await invoke<{ content: string }>("preview_generated_run_sh", {
+        directory: deployDir,
+      });
+      setRunShPreviewContent(r.content);
+      setRunShPreviewOpen(true);
+    } catch (e) {
+      setServiceCommandsError(String(e));
+    } finally {
+      setRunShPreviewLoading(false);
+    }
+  }
 
   async function saveEnvFile() {
     if (!deployDir?.trim()) return;
@@ -1271,6 +1369,38 @@ export function ProjectsPanel({
             ) : (
               <p className="text-sm text-slate-500">{t("auto.ProjectsPanel_tsx.37")}</p>
             )}
+            {deployDir ? (
+              <div className="rounded-lg border border-border-subtle bg-black/20 p-3">
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  {tr("Команды сервиса", "Service commands")}
+                </p>
+                <p className="mt-2 text-xs text-slate-400">
+                  {tr(
+                    "Pirate создаёт run.sh в корне релиза (wrapper); ваш скрипт — в .release/. Пример: cd .release && ./run.sh start — убедитесь, что build копирует run.sh в .release.",
+                    "Pirate generates run.sh at the release root (wrapper); your app script lives in .release/. Example: cd .release && ./run.sh start — ensure build copies run.sh into .release.",
+                  )}
+                </p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={!deployDir}
+                    onClick={() => setServiceCommandsOpen(true)}
+                    className={`${btnBase} border border-border-subtle bg-panel-raised text-slate-200`}
+                  >
+                    {tr("Настроить команды", "Configure commands")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!deployDir || runShPreviewLoading}
+                    onClick={() => void previewRunSh()}
+                    className={`${btnBase} border border-border-subtle bg-panel-raised text-slate-200`}
+                  >
+                    {runShPreviewLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                    {tr("Preview run.sh", "Preview run.sh")}
+                  </button>
+                </div>
+              </div>
+            ) : null}
             <button type="button" disabled={!deployDir} onClick={() => setGuidedStep(2)} className={btnPrimary}>
               {t("auto.ProjectsPanel_tsx.38")}
               <ChevronRight className="h-4 w-4" />
@@ -2308,6 +2438,300 @@ export function ProjectsPanel({
                   </>
                 )}
               </section>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {serviceCommandsOpen ? (
+        <div className="fixed inset-0 z-modalNestedHigh flex items-center justify-center bg-black/70 p-4">
+          <div
+            className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#050204] shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="service-commands-modal-title"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
+              <div>
+                <h3 id="service-commands-modal-title" className="text-sm font-semibold text-slate-100">
+                  {tr("Команды сервиса (pirate.toml)", "Service commands (pirate.toml)")}
+                </h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  {tr(
+                    "[start].cmd выполняется внутри generated run.sh на сервере.",
+                    "[start].cmd runs inside the generated run.sh on the server.",
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-400 hover:text-slate-200"
+                onClick={() => setServiceCommandsOpen(false)}
+                aria-label={tr("Закрыть", "Close")}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 space-y-3 overflow-auto px-5 py-4 text-xs">
+              {(
+                [
+                  ["buildCmd", "[build].cmd", tr("Сборка", "Build")],
+                  ["testCmd", "[test].cmd", tr("Тест", "Test")],
+                  ["startCmd", "[start].cmd", tr("Запуск", "Start")],
+                  ["stopCmd", "[stop].cmd", tr("Остановка", "Stop")],
+                  ["updateCmd", "[update].cmd", tr("Обновление", "Update")],
+                ] as const
+              ).map(([key, label, title]) => (
+                <label key={key} className="block">
+                  <span className="font-mono text-slate-400">
+                    {title} <span className="text-slate-500">({label})</span>
+                  </span>
+                  <textarea
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 p-2 font-mono text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-amber-400/40"
+                    rows={key === "buildCmd" ? 3 : 2}
+                    value={serviceCommands[key]}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({ ...prev, [key]: e.target.value }))
+                    }
+                    spellCheck={false}
+                  />
+                </label>
+              ))}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block">
+                  <span className="font-mono text-slate-400">[build].output_path</span>
+                  <input
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 px-2 py-1.5 font-mono text-xs text-slate-200"
+                    value={serviceCommands.buildOutputPath}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({ ...prev, buildOutputPath: e.target.value }))
+                    }
+                    placeholder=".release"
+                  />
+                </label>
+                <label className="block">
+                  <span className="font-mono text-slate-400">[update].output_path</span>
+                  <input
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 px-2 py-1.5 font-mono text-xs text-slate-200"
+                    value={serviceCommands.updateOutputPath}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({ ...prev, updateOutputPath: e.target.value }))
+                    }
+                  />
+                </label>
+                <label className="block">
+                  <span className="font-mono text-slate-400">[project].env_path</span>
+                  <input
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 px-2 py-1.5 font-mono text-xs text-slate-200"
+                    value={serviceCommands.envPath}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({ ...prev, envPath: e.target.value }))
+                    }
+                    placeholder=".env.prod"
+                  />
+                </label>
+                <label className="block">
+                  <span className="font-mono text-slate-400">[project].env_link</span>
+                  <input
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 px-2 py-1.5 font-mono text-xs text-slate-200"
+                    value={serviceCommands.envLink}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({ ...prev, envLink: e.target.value }))
+                    }
+                    placeholder=".release/.env"
+                  />
+                </label>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 space-y-3">
+                <div>
+                  <p className="text-sm font-medium text-slate-200">
+                    {tr("Перенос из прошлой версии", "Carry from previous release")}
+                  </p>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                    {tr(
+                      "Пути относительно корня релиза (releases/<ver>/). Сохраняется в pirate.toml и применяется автоматически при каждом деплое.",
+                      "Paths relative to the release root (releases/<ver>/). Saved in pirate.toml and applied automatically on every deploy.",
+                    )}
+                  </p>
+                </div>
+                <label className="block">
+                  <span className="font-mono text-slate-400">[update].strategy</span>
+                  <select
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 px-2 py-1.5 font-mono text-xs text-slate-200"
+                    value={serviceCommands.updateStrategy}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({ ...prev, updateStrategy: e.target.value }))
+                    }
+                  >
+                    <option value="">{tr("auto (merge при обновлении)", "auto (merge on update)")}</option>
+                    <option value="merge">merge</option>
+                    <option value="replace">replace</option>
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="font-mono text-slate-400">[update].carry_paths</span>
+                  <textarea
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 p-2 font-mono text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-amber-400/40"
+                    rows={3}
+                    value={serviceCommands.carryPaths.join("\n")}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({
+                        ...prev,
+                        carryPaths: e.target.value
+                          .split("\n")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      }))
+                    }
+                    placeholder={"keys\n.env\ndata/secrets"}
+                    spellCheck={false}
+                  />
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    {tr("Один путь на строку (файл или папка).", "One path per line (file or folder).")}
+                  </span>
+                </label>
+                <label className="flex items-center gap-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={serviceCommands.carryOverwrite}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({
+                        ...prev,
+                        carryOverwrite: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span>
+                    {tr(
+                      "carry_overwrite — перезаписывать файлы из новой версии файлами из прошлой",
+                      "carry_overwrite — overwrite new-release files with previous-release copies",
+                    )}
+                  </span>
+                </label>
+                <label className="block">
+                  <span className="font-mono text-slate-400">[update.shared].paths</span>
+                  <textarea
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 p-2 font-mono text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-amber-400/40"
+                    rows={2}
+                    value={serviceCommands.sharedPaths.join("\n")}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({
+                        ...prev,
+                        sharedPaths: e.target.value
+                          .split("\n")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      }))
+                    }
+                    placeholder={"keys\ndata"}
+                    spellCheck={false}
+                  />
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    {tr(
+                      "Постоянные каталоги в shared/ на сервере (не внутри releases/).",
+                      "Durable dirs under shared/ on the server (outside releases/).",
+                    )}
+                  </span>
+                </label>
+                <label className="block">
+                  <span className="font-mono text-slate-400">[update.shared].link_into_release</span>
+                  <textarea
+                    className="mt-1 w-full rounded-lg border border-white/10 bg-black/40 p-2 font-mono text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-amber-400/40"
+                    rows={2}
+                    value={serviceCommands.sharedLinkIntoRelease.join("\n")}
+                    onChange={(e) =>
+                      setServiceCommands((prev) => ({
+                        ...prev,
+                        sharedLinkIntoRelease: e.target.value
+                          .split("\n")
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      }))
+                    }
+                    placeholder={"keys:keys\n.release/data:data"}
+                    spellCheck={false}
+                  />
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    {tr(
+                      "Формат release_rel:shared_name — симлинк из релиза в shared/.",
+                      "Format release_rel:shared_name — symlink from release into shared/.",
+                    )}
+                  </span>
+                </label>
+              </div>
+              {serviceCommandsError ? (
+                <p className="text-sm text-rose-300/90">{serviceCommandsError}</p>
+              ) : null}
+            </div>
+            <div className="flex justify-end gap-2 border-t border-white/10 px-5 py-3">
+              <button
+                type="button"
+                className={`${btnBase} border border-white/10 bg-white/5 text-slate-300 hover:text-slate-100`}
+                onClick={() => void previewRunSh()}
+                disabled={runShPreviewLoading}
+              >
+                {runShPreviewLoading ? tr("Загрузка...", "Loading...") : tr("Preview run.sh", "Preview run.sh")}
+              </button>
+              <button
+                type="button"
+                className={`${btnBase} border border-white/10 bg-white/5 text-slate-300 hover:text-slate-100`}
+                onClick={() => setServiceCommandsOpen(false)}
+              >
+                {tr("Закрыть", "Close")}
+              </button>
+              <button
+                type="button"
+                disabled={serviceCommandsSaving}
+                className={`${btnBase} border border-amber-500/30 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 disabled:opacity-50`}
+                onClick={() => void saveServiceCommands()}
+              >
+                {serviceCommandsSaving ? tr("Сохраняем...", "Saving...") : tr("Сохранить", "Save")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {runShPreviewOpen ? (
+        <div className="fixed inset-0 z-modalNestedHigh flex items-center justify-center bg-black/70 p-4">
+          <div
+            className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#050204] shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="runsh-preview-modal-title"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-white/10 px-5 py-4">
+              <div>
+                <h3 id="runsh-preview-modal-title" className="text-sm font-semibold text-slate-100">
+                  {tr("Preview: generated run.sh (корень релиза)", "Preview: generated run.sh (release root)")}
+                </h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  {tr(
+                    "Это wrapper Pirate, не ваш .release/run.sh.",
+                    "This is Pirate's wrapper, not your .release/run.sh.",
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-400 hover:text-slate-200"
+                onClick={() => setRunShPreviewOpen(false)}
+                aria-label={tr("Закрыть", "Close")}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto px-5 py-4">
+              <pre className="whitespace-pre-wrap break-words rounded-lg bg-black/40 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
+                {runShPreviewContent}
+              </pre>
+            </div>
+            <div className="flex justify-end border-t border-white/10 px-5 py-3">
+              <button
+                type="button"
+                className={`${btnBase} border border-white/10 bg-white/5 text-slate-300 hover:text-slate-100`}
+                onClick={() => setRunShPreviewOpen(false)}
+              >
+                {tr("Закрыть", "Close")}
+              </button>
             </div>
           </div>
         </div>

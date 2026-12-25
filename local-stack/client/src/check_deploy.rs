@@ -179,4 +179,70 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn preflight_missing_release_run_sh_blocks() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("check-deploy-pf-runsh-{pid}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join(".release")).unwrap();
+        fs::write(dir.join("run.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(
+            dir.join("pirate.toml"),
+            r#"
+[project]
+name = "x"
+[build]
+output_path = ".release"
+[start]
+cmd = "cd .release && ./run.sh start"
+[stop]
+cmd = "cd .release && ./run.sh stop"
+"#,
+        )
+        .unwrap();
+
+        let report = run_projects_preflight(&dir, "0.1.1", Some("http://127.0.0.1:50051"), true, None);
+        assert!(!report.ready);
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.id == "service_commands" && !c.ok)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preflight_runtime_dirs_writable_ok_after_build_layout() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("check-deploy-runtime-{pid}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".release").join("bin")).unwrap();
+        fs::write(dir.join(".release/bin/app"), b"").unwrap();
+        fs::write(
+            dir.join("pirate.toml"),
+            r#"
+[project]
+name = "x"
+[build]
+output_path = ".release"
+[start]
+cmd = "cd .release && ./bin/app"
+"#,
+        )
+        .unwrap();
+
+        let report = run_projects_preflight(&dir, "0.1.1", Some("http://127.0.0.1:50051"), true, None);
+        assert!(
+            !report
+                .checks
+                .iter()
+                .any(|c| c.id == "service_commands" && !c.ok && c.detail.contains("not writable"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

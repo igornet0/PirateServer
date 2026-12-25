@@ -297,13 +297,16 @@ dist-manifest:
 	./scripts/write-release-manifest.sh
 
 dist-linux:
-	@chmod +x scripts/build-linux-bundle.sh scripts/linux-bundle-build.sh scripts/preflight-linux-rust-docker.sh scripts/linux-bundle-build-rust-in-docker.sh scripts/linux-bundle-rust-docker-entry.sh scripts/read-version.sh scripts/write-server-stack-manifest.sh
+	@chmod +x scripts/build-linux-bundle.sh scripts/linux-bundle-build.sh scripts/preflight-linux-rust-docker.sh scripts/linux-bundle-build-rust-in-docker.sh scripts/linux-bundle-rust-docker-entry.sh scripts/read-version.sh scripts/write-server-stack-manifest.sh scripts/verify-deploy-server-bundle.sh
 	UI_BUILD=$(UI_BUILD) ARCH=$(ARCH) ./scripts/build-linux-bundle.sh
+	@BUNDLE=$$(ls -t dist/pirate-linux-$(if $(filter arm64,$(ARCH)),aarch64,amd64)$(if $(filter 0,$(UI_BUILD)),-no-ui,)-*.tar.gz 2>/dev/null | head -1); \
+	test -n "$$BUNDLE" || (echo "dist-linux: no bundle in dist/" >&2; exit 1); \
+	./scripts/verify-deploy-server-bundle.sh "$$BUNDLE"
 
 # Build Linux server bundle and push to deploy-server (gRPC URL). Requires network to DEPLOY_URL.
 # Example: make server-stack-ota DEPLOY_URL=http://192.168.0.30:50051 ARCH=arm64 UI_BUILD=0
 server-stack-ota: dist-linux
-	@chmod +x scripts/pirate-server-stack-update.sh
+	@chmod +x scripts/pirate-server-stack-update.sh scripts/verify-deploy-server-bundle.sh
 	@test -n "$(DEPLOY_URL)" || (echo "Set DEPLOY_URL, e.g. DEPLOY_URL=http://192.168.0.30:50051" >&2; exit 1)
 	ARCH="$(ARCH)" ./scripts/pirate-server-stack-update.sh "$(DEPLOY_URL)"
 

@@ -12,6 +12,7 @@ Environment=RUST_LOG=info
 ExecStart=/usr/local/bin/control-api --deploy-root /var/lib/pirate/deploy --listen-port 8080
 Restart=on-failure
 RestartSec=3
+LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target

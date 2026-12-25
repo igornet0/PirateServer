@@ -101,11 +101,12 @@ pub async fn run_raw_quic_relay(
     }
 
     if frame.command == CMD_UDP_ASSOCIATE {
+        let udp_port = ctx.expected_port as u16;
         let connect_host =
-            crate::upstream_connect::resolve_connect_host(&ctx.expected_host);
+            crate::upstream_connect::resolve_connect_host(&ctx.expected_host, udp_port);
         let (udp, peer) = match crate::upstream_connect::open_upstream_udp(
             &connect_host,
-            ctx.expected_port as u16,
+            udp_port,
         )
         .await
         {
@@ -155,11 +156,12 @@ pub async fn run_raw_quic_relay(
         return;
     }
 
+    let connect_port = ctx.expected_port as u16;
     let connect_host =
-        crate::upstream_connect::resolve_connect_host(&ctx.expected_host);
+        crate::upstream_connect::resolve_connect_host(&ctx.expected_host, connect_port);
     let tcp = match crate::upstream_connect::connect_upstream(
         &connect_host,
-        ctx.expected_port as u16,
+        connect_port,
     )
     .await
     {

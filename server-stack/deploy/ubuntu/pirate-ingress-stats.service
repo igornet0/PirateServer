@@ -1,0 +1,16 @@
+[Unit]
+Description=Pirate sing-box ingress traffic stats sync (Clash API → metadata DB)
+After=network-online.target pirate-sing-box.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=-/etc/pirate-ingress.env
+ExecStart=/usr/local/bin/ingress-stats-sync
+Nice=10
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

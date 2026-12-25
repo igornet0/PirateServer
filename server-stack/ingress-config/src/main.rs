@@ -16,6 +16,9 @@ struct Args {
     /// Shell command to run after a successful write (e.g. `systemctl reload sing-box`).
     #[arg(long, env = "INGRESS_RELOAD_CMD")]
     reload_cmd: Option<String>,
+    /// Write config only; pirate-ingress-reload runs sing-box check then reload.
+    #[arg(long)]
+    no_reload: bool,
 }
 
 #[tokio::main]
@@ -29,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
     let db = DbStore::connect(&args.database_url).await?;
-    let rows = db.list_grpc_proxy_sessions_page(10_000, 0, Some(false)).await?;
+    let rows = ingress_config::list_sessions_for_ingress(&db).await?;
     let opts = SingboxBuildOptions::default();
     let doc = build_singbox_config(&rows, &opts)?;
     let text = serde_json::to_string_pretty(&doc)?;
@@ -39,7 +42,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(&args.output, &text)?;
     info!(path = %args.output.display(), bytes = text.len(), "wrote sing-box config");
 
-    if let Some(cmd) = args.reload_cmd.as_ref().filter(|s| !s.trim().is_empty()) {
+    if !args.no_reload {
+        if let Some(cmd) = args.reload_cmd.as_ref().filter(|s| !s.trim().is_empty()) {
         let r = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(cmd)
@@ -48,10 +52,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .stderr(Stdio::inherit())
             .status()
             .await;
-        match r {
-            Ok(s) if s.success() => info!("reload command completed"),
-            Ok(s) => warn!(code = ?s.code(), "reload command failed"),
-            Err(e) => warn!(%e, "reload command spawn failed"),
+            match r {
+                Ok(s) if s.success() => info!("reload command completed"),
+                Ok(s) => warn!(code = ?s.code(), "reload command failed"),
+                Err(e) => warn!(%e, "reload command spawn failed"),
+            }
         }
     }
 

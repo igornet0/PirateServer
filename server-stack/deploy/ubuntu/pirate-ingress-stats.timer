@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Pirate sing-box ingress stats sync
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=pirate-ingress-stats.service
+
+[Install]
+WantedBy=timers.target

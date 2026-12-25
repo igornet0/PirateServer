@@ -74,6 +74,57 @@ pub fn scheme_host_port(endpoint: &str) -> Result<(bool, String, Option<u16>), S
     Ok((https, rest.to_string(), None))
 }
 
+pub fn is_ip_literal(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    h.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Fallback connect IPs from board settings and `PIRATE_GRPC_CONNECT_IPS` (comma-separated).
+pub fn grpc_connect_ips_from_board(board: &crate::settings::BoardConfig) -> Vec<String> {
+    let mut ips = board.grpc_connect_ips.clone().unwrap_or_default();
+    if let Ok(env) = std::env::var("PIRATE_GRPC_CONNECT_IPS") {
+        for part in env.split(',') {
+            let t = part.trim();
+            if !t.is_empty() && !ips.iter().any(|x| x == t) {
+                ips.push(t.to_string());
+            }
+        }
+    }
+    ips
+}
+
+/// Domain for TLS SNI / HTTP Host: `grpc_tls_host` → `grpc_tls_sni` → `traffic_base` → endpoint host.
+pub fn effective_tls_domain(
+    board: &crate::settings::BoardConfig,
+    endpoint: &str,
+) -> Result<String, String> {
+    for raw in [
+        board.grpc_tls_host.as_deref(),
+        board.grpc_tls_sni.as_deref(),
+    ] {
+        if let Some(s) = raw {
+            let t = normalize_tls_sni(s);
+            if !t.is_empty() && !is_ip_literal(&t) {
+                return Ok(t);
+            }
+        }
+    }
+    if let Some(tb) = board.traffic_base.as_deref() {
+        if let Ok((_, h, _)) = scheme_host_port(tb) {
+            if !is_ip_literal(&h) {
+                return Ok(h);
+            }
+        }
+    }
+    let (_, host, _) = scheme_host_port(endpoint)?;
+    if is_ip_literal(&host) {
+        return Err(
+            "endpoint uses IP but no grpc_tls_host/grpc_tls_sni/traffic_base domain is set".into(),
+        );
+    }
+    Ok(host)
+}
+
 /// Hostname for TLS SNI: strip scheme, path, and port from URL-like values.
 pub fn normalize_tls_sni(raw: &str) -> String {
     let t = raw.trim();

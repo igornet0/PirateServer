@@ -2,11 +2,10 @@
 
 use crate::config::normalize_endpoint;
 use crate::connection_manager::ConnectionManager;
-use crate::grpc_transport::apply_stealth_metadata;
+use crate::grpc_transport::{apply_stealth_metadata, deploy_service_client, deploy_service_endpoint};
 use crate::settings::BoardConfig;
 use deploy_auth::attach_auth_metadata;
 use deploy_proto::deploy::{proxy_client_msg, proxy_server_msg, ProxyClientMsg, ProxyOpen};
-use deploy_proto::DeployServiceClient;
 use ed25519_dalek::SigningKey;
 use futures_util::StreamExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -271,7 +270,7 @@ async fn open_persistent_tunnel(ctx: &RelayContext, dns_host: &str) -> Result<Pe
         .map_err(|e| e.to_string())?;
 
     let channel = ctx.pool.channel_for(&ep, &board_cfg)?;
-    let mut client = DeployServiceClient::new(channel);
+    let mut client = deploy_service_client(channel, &deploy_service_endpoint(&ep, board_cfg))?;
 
     let (tx_req, rx_req) = mpsc::channel::<ProxyClientMsg>(16);
     let open = ProxyClientMsg {

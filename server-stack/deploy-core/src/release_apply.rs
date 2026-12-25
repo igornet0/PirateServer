@@ -2,7 +2,8 @@
 
 use crate::pirate_project::{PirateManifest, UpdateUnpackStrategy};
 use crate::process_manager::{
-    apply_sidecar_manifest, run_update_cmd, NginxSnippetWriteResult, DEFAULT_UPDATE_CMD_TIMEOUT,
+    apply_sidecar_manifest, ensure_runtime_writable_dirs, run_update_cmd, NginxSnippetWriteResult,
+    DEFAULT_UPDATE_CMD_TIMEOUT,
 };
 use crate::shared_layout::{apply_shared_links_into_release, ensure_shared_dirs};
 use crate::{release_dir_for_version, releases_dir};
@@ -49,18 +50,21 @@ pub fn apply_release_artifact(opts: ApplyReleaseOptions<'_>) -> Result<ApplyRele
         }
         UpdateUnpackStrategy::Merge => {
             std::fs::create_dir_all(&release_dir).map_err(|e| e.to_string())?;
-            if let Some(prev_ver) = opts.previous_version.filter(|v| !v.trim().is_empty()) {
-                let prev_dir = release_dir_for_version(opts.project_root, prev_ver);
-                if prev_dir.is_dir() && !opts.manifest.update.carry_paths.is_empty() {
-                    copy_tree_selective(
-                        &prev_dir,
-                        &release_dir,
-                        &opts.manifest.update.carry_paths,
-                        opts.manifest.update.carry_overwrite,
-                    )?;
-                }
-            }
             unpack_tar_gz(opts.tar_path, &release_dir)?;
+        }
+    }
+
+    // After unpack so `carry_overwrite` matches its docs: when false, keep files from the
+    // new artifact; when true (or path absent in the new release), copy from previous.
+    if let Some(prev_ver) = opts.previous_version.filter(|v| !v.trim().is_empty()) {
+        let prev_dir = release_dir_for_version(opts.project_root, prev_ver);
+        if prev_dir.is_dir() && !opts.manifest.update.carry_paths.is_empty() {
+            copy_tree_selective(
+                &prev_dir,
+                &release_dir,
+                &opts.manifest.update.carry_paths,
+                opts.manifest.update.carry_overwrite,
+            )?;
         }
     }
 
@@ -70,6 +74,9 @@ pub fn apply_release_artifact(opts: ApplyReleaseOptions<'_>) -> Result<ApplyRele
         .map_err(|e| e.to_string())?;
 
     apply_shared_links_into_release(opts.project_root, &release_dir, opts.manifest)?;
+
+    ensure_runtime_writable_dirs(opts.project_root, &release_dir, opts.manifest)
+        .map_err(|e| format!("runtime dirs: {e}"))?;
 
     let prev_dir = opts.previous_version.and_then(|v| {
         let t = v.trim();
@@ -198,7 +205,6 @@ fn unpack_tar_gz_rust(src: &Path, dst: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pirate_project::PirateManifest;
 
     #[test]
     fn merge_unpack_keeps_extra_files() {
@@ -231,6 +237,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(new.join("f.txt")).unwrap(), "new");
         copy_tree_selective(&prev, &new, &["f.txt".to_string()], true).unwrap();
         assert_eq!(std::fs::read_to_string(new.join("f.txt")).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn carry_fills_missing_paths_after_unpack_semantics() {
+        let root = std::env::temp_dir().join(format!("pirate-carry-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let prev = root.join("prev");
+        let new = root.join("new");
+        std::fs::create_dir_all(prev.join("keys")).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(prev.join("keys/secret.pem"), b"k").unwrap();
+        // New release has no keys/ — carry should add it even with overwrite=false.
+        copy_tree_selective(&prev, &new, &["keys".to_string()], false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(new.join("keys/secret.pem")).unwrap(),
+            "k"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

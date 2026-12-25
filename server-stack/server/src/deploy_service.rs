@@ -12,7 +12,7 @@ use deploy_core::{
     normalize_project_id, pirate_project::PirateManifest,
     pirate_project::read_pirate_project_version_from_deploy_root, process_manager,
     project_deploy_root, read_current_version_from_symlink, DEFAULT_MANIFEST_CMD_TIMEOUT,
-    read_host_stack_ui_flags, read_server_stack_bundle_version_from_var_lib, refresh_process_state,
+    read_host_stack_ui_flags, read_server_stack_bundle_version_from_var_lib, refresh_deploy_process_state,
     release_dir_for_version, status_current_version_display, validate_project_id,
     validate_version as validate_version_core, AppState,
 };
@@ -568,6 +568,24 @@ fn validate_ingress_update(inner: &UpdateProxySettingsRequest) -> Result<Ingress
     })
 }
 
+async fn ensure_ingress_tcp_port_available(
+    db: &DbStore,
+    port: i32,
+    exclude_session_id: Option<&str>,
+) -> Result<(), Status> {
+    let conflict = db
+        .find_active_ingress_tcp_port_conflict(port, exclude_session_id)
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+    if let Some(c) = conflict {
+        return Err(Status::invalid_argument(format!(
+            "ingress_listen_port {port} is already used by active session {} ({})",
+            c.session_id, c.board_label
+        )));
+    }
+    Ok(())
+}
+
 fn expires_ms_from_policy_json(
     policy_json: &str,
     expires_at: chrono::DateTime<chrono::Utc>,
@@ -911,24 +929,102 @@ async fn run_stop_cmd_for_release(root: &Path, current_version: &str) -> Result<
     }
     let m = PirateManifest::read_file(&manifest_path)
         .map_err(|e| Status::internal(format!("read pirate.toml: {e}")))?;
-    let stop_cmd = m.stop.cmd.trim().to_string();
+    let mut stop_cmd = m.stop.cmd.trim().to_string();
     if stop_cmd.is_empty() {
-        return Ok(());
+        let app_run = rd.join(".release").join("run.sh");
+        if app_run.is_file() {
+            stop_cmd = "cd .release && ./run.sh stop".to_string();
+        } else {
+            return Ok(());
+        }
     }
+    let log_path = root.join(".pirate").join("runtime.log");
+    let stop_cmd_log = stop_cmd.clone();
     tokio::task::spawn_blocking(move || {
-        process_manager::run_manifest_cmd(&rd, &m, &stop_cmd, DEFAULT_MANIFEST_CMD_TIMEOUT)
+        let result = process_manager::run_manifest_cmd(&rd, &m, &stop_cmd, DEFAULT_MANIFEST_CMD_TIMEOUT);
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            use std::io::Write;
+            let _ = writeln!(f, "\n--- stop.cmd ({}) ---", stop_cmd_log);
+            match &result {
+                Ok(()) => {
+                    let _ = writeln!(f, "stop.cmd: ok");
+                }
+                Err(e) => {
+                    let _ = writeln!(f, "stop.cmd: {e}");
+                }
+            }
+        }
+        result
     })
     .await
     .map_err(|e| Status::internal(e.to_string()))?
     .map_err(|e| Status::failed_precondition(format!("stop.cmd: {e}")))
 }
 
-async fn stop_project(root: &Path, st: &mut AppState) -> Result<(), Status> {
+async fn force_kill_project_listeners(root: &Path, project_id: &str, ports: &[u16]) {
+    if ports.is_empty() {
+        return;
+    }
+    try_sigkill_project_listeners_matching_deploy(root, project_id, ports).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let still = wait_until_listen_ports_free(ports).await;
+    if !still.is_empty() {
+        try_sigkill_project_listeners_matching_deploy(root, project_id, &still).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+async fn stop_project(root: &Path, project_id: &str, st: &mut AppState) -> Result<(), Status> {
     run_stop_cmd_for_release(root, &st.current_version).await?;
     if let Some(ref mut c) = st.child {
         stop_child(c).await;
         st.child = None;
     }
+
+    let ver = if st.current_version.is_empty() {
+        read_current_version_from_symlink(root).unwrap_or_default()
+    } else {
+        st.current_version.clone()
+    };
+    if !ver.is_empty() {
+        let rd = release_dir_for_version(root, &ver);
+        let rd_kill = rd.clone();
+        tokio::task::spawn_blocking(move || process_manager::kill_deploy_daemon_pids(&rd_kill))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        let ports = collect_ports_for_remove_project(root);
+        force_kill_project_listeners(root, project_id, &ports).await;
+
+        let mut still_busy = wait_until_listen_ports_free(&ports).await;
+        // Drop ports still held only by this deployment's listeners, then force-kill again.
+        let foreign = filter_still_busy_ports_excluding_same_project_remove(
+            root,
+            project_id,
+            &still_busy,
+        );
+        if foreign.is_empty() && !still_busy.is_empty() {
+            try_sigkill_project_listeners_matching_deploy(root, project_id, &still_busy).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            still_busy = wait_until_listen_ports_free(&ports).await;
+        } else {
+            still_busy = foreign;
+        }
+        if !still_busy.is_empty() {
+            warn!(
+                project = %project_id,
+                ports = ?still_busy,
+                "ports still listening after stop"
+            );
+            return Err(Status::failed_precondition(format!(
+                "ports still listening after stop: {still_busy:?}"
+            )));
+        }
+    }
+
     if let Some(mut rs) = process_manager::read_runtime_state(root) {
         rs.status = "stopped".to_string();
         rs.pid = None;
@@ -952,6 +1048,9 @@ fn occupied_ports_from_manifest(manifest: &PirateManifest) -> Vec<u16> {
     if manifest.proxy.enabled && manifest.proxy.port > 0 {
         ports.insert(manifest.proxy.port);
     }
+    if manifest.health.port > 0 {
+        ports.insert(manifest.health.port);
+    }
     ports.into_iter().collect()
 }
 
@@ -968,28 +1067,17 @@ fn detect_busy_ports(ports: &[u16]) -> Vec<u16> {
 
 /// Drop ports that are "busy" only because this project's managed process still holds them
 /// (same `project_id` under `project_deploy_root`; verified via `/proc` on Linux).
+///
+/// Uses the same attribution heuristics as remove-project (managed PID / descendants, cwd,
+/// cmdline/exe, open files) so ValidateDeploy does not block redeploy when the running
+/// release still listens on api/web/proxy ports — Deploy will stop that process first.
 fn filter_busy_ports_excluding_same_project(
     base_root: &Path,
     project_id: &str,
     busy: &[u16],
 ) -> Vec<u16> {
     let root = project_deploy_root(base_root, project_id);
-    let Some(rs) = process_manager::read_runtime_state(&root) else {
-        return busy.to_vec();
-    };
-    let pid = match rs.pid {
-        Some(p) if p > 0 => p,
-        _ => return busy.to_vec(),
-    };
-    let want = normalize_project_id(project_id);
-    let got = normalize_project_id(&rs.project_id);
-    if !got.is_empty() && got != want {
-        return busy.to_vec();
-    }
-    busy.iter()
-        .copied()
-        .filter(|&p| !listen_port_owner::pid_listens_on_deploy_port(pid, p))
-        .collect()
+    filter_still_busy_ports_excluding_same_project_remove(&root, project_id, busy)
 }
 
 /// Ports to verify after stopping the managed process: runtime_state + `pirate.toml` services/proxy.
@@ -1390,6 +1478,27 @@ impl DeployService for DeployServiceImpl {
             return Err(Status::invalid_argument("SHA-256 mismatch"));
         }
 
+        // Stop the previous release before unpacking so redeploy frees ports held by
+        // this project's running process (ValidateDeploy already allows those ports).
+        {
+            let mut map = self.states.lock().await;
+            let st = map
+                .entry(project_key.clone())
+                .or_insert_with(AppState::default);
+            refresh_deploy_process_state(st, &project_root);
+            if st.current_version.is_empty() {
+                if let Some(v) = read_current_version_from_symlink(&project_root) {
+                    st.current_version = v;
+                }
+            }
+            if let Err(e) = stop_project(&project_root, &project_key, st).await {
+                st.state = "error".to_string();
+                st.last_error = Some(e.message().to_string());
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(e);
+            }
+        }
+
         let previous_version = read_current_version_from_symlink(&project_root)
             .filter(|v| !v.trim().is_empty());
 
@@ -1435,6 +1544,18 @@ impl DeployService for DeployServiceImpl {
                 std::fs::remove_file(&tp).map_err(|e| e.to_string())?;
 
                 let apply = |m: &PirateManifest| -> Result<Option<process_manager::NginxSnippetWriteResult>, String> {
+                    m.validate_update()?;
+                    if let Some(prev_ver) = prev.as_ref().filter(|v| !v.trim().is_empty()) {
+                        let prev_dir = release_dir_for_version(&root, prev_ver);
+                        if prev_dir.is_dir() && !m.update.carry_paths.is_empty() {
+                            deploy_core::copy_tree_selective(
+                                &prev_dir,
+                                &rd,
+                                &m.update.carry_paths,
+                                m.update.carry_overwrite,
+                            )?;
+                        }
+                    }
                     let snippet = process_manager::apply_sidecar_manifest(&rd, m)
                         .map_err(|e| e.to_string())?;
                     deploy_core::shared_layout::ensure_shared_dirs(&root, m)
@@ -1522,18 +1643,8 @@ impl DeployService for DeployServiceImpl {
         let bf = self.binary_fallback.clone();
         let mut map = self.states.lock().await;
         let st = map.entry(project_key.clone()).or_insert_with(AppState::default);
-        refresh_process_state(st);
-        if st.current_version.is_empty() {
-            if let Some(v) = read_current_version_from_symlink(&root) {
-                st.current_version = v;
-            }
-        }
-
-        if let Err(e) = stop_project(&root, st).await {
-            st.state = "error".to_string();
-            st.last_error = Some(e.message().to_string());
-            return Err(e);
-        }
+        refresh_deploy_process_state(st, &root);
+        // Previous release was stopped after upload verify (before unpack).
 
         if let Err(e) = set_current_symlink(&root, &version) {
             error!(error = %e, "symlink");
@@ -1715,7 +1826,7 @@ impl DeployService for DeployServiceImpl {
         let root = project_deploy_root(&self.base_root, &inner.project_id);
         let mut map = self.states.lock().await;
         let st = map.entry(key.clone()).or_insert_with(AppState::default);
-        refresh_process_state(st);
+        refresh_deploy_process_state(st, &root);
 
         let current = status_current_version_display(
             &st.current_version,
@@ -1763,14 +1874,14 @@ impl DeployService for DeployServiceImpl {
         let bf = self.binary_fallback.clone();
         let mut map = self.states.lock().await;
         let st = map.entry(key.clone()).or_insert_with(AppState::default);
-        refresh_process_state(st);
+        refresh_deploy_process_state(st, &root);
         if st.current_version.is_empty() {
             if let Some(v) = read_current_version_from_symlink(&root) {
                 st.current_version = v;
             }
         }
 
-        if let Err(e) = stop_project(&root, st).await {
+        if let Err(e) = stop_project(&root, &key, st).await {
             st.state = "error".to_string();
             st.last_error = Some(e.message().to_string());
             return Err(e);
@@ -1856,8 +1967,19 @@ impl DeployService for DeployServiceImpl {
 
         let ports = occupied_ports_from_manifest(&manifest);
         let busy = detect_busy_ports(&ports);
-        let busy = filter_busy_ports_excluding_same_project(&self.base_root, &inner.project_id, &busy);
-        for p in busy {
+        let foreign_busy =
+            filter_busy_ports_excluding_same_project(&self.base_root, &inner.project_id, &busy);
+        let same_project_busy: Vec<u16> = busy
+            .iter()
+            .copied()
+            .filter(|p| !foreign_busy.contains(p))
+            .collect();
+        if !same_project_busy.is_empty() {
+            warnings.push(format!(
+                "ports {same_project_busy:?} are held by this project's running process; deploy will stop it before applying the new release"
+            ));
+        }
+        for p in foreign_busy {
             blockers.push(format!("port {p} is already occupied on host"));
         }
 
@@ -1929,9 +2051,9 @@ impl DeployService for DeployServiceImpl {
 
         let mut map = self.states.lock().await;
         let st = map.entry(key.clone()).or_insert_with(AppState::default);
-        refresh_process_state(st);
+        refresh_deploy_process_state(st, &root);
         let had_managed_process = st.child.is_some();
-        if let Err(e) = stop_project(&root, st).await {
+        if let Err(e) = stop_project(&root, &key, st).await {
             drop(map);
             return Err(e);
         }
@@ -2052,7 +2174,7 @@ impl DeployService for DeployServiceImpl {
         let root = project_deploy_root(&self.base_root, &inner.project_id);
         let mut map = self.states.lock().await;
         let st = map.entry(key.clone()).or_insert_with(AppState::default);
-        refresh_process_state(st);
+        refresh_deploy_process_state(st, &root);
 
         if st.current_version.is_empty() {
             if let Some(v) = read_current_version_from_symlink(&root) {
@@ -2060,7 +2182,13 @@ impl DeployService for DeployServiceImpl {
             }
         }
 
-        stop_project(&root, st).await?;
+        stop_project(&root, &key, st).await?;
+        refresh_deploy_process_state(st, &root);
+        if st.state == "running" {
+            return Err(Status::failed_precondition(
+                "stop completed but app process still running",
+            ));
+        }
         st.state = "stopped".to_string();
         st.last_error = None;
 
@@ -2115,7 +2243,7 @@ impl DeployService for DeployServiceImpl {
         let bf = self.binary_fallback.clone();
         let mut map = self.states.lock().await;
         let st = map.entry(key.clone()).or_insert_with(AppState::default);
-        refresh_process_state(st);
+        refresh_deploy_process_state(st, &root);
 
         let mut ver = st.current_version.clone();
         if ver.is_empty() {
@@ -2134,7 +2262,7 @@ impl DeployService for DeployServiceImpl {
             )));
         }
 
-        if let Err(e) = stop_project(&root, st).await {
+        if let Err(e) = stop_project(&root, &key, st).await {
             return Err(e);
         }
 
@@ -2880,8 +3008,8 @@ impl DeployService for DeployServiceImpl {
         }
 
         let port = open.port;
-        let connect_host = crate::upstream_connect::resolve_connect_host(&host);
         let connect_port = port as u16;
+        let connect_host = crate::upstream_connect::resolve_connect_host(&host, connect_port);
         let bytes_in = Arc::new(AtomicU64::new(0));
         let bytes_out = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel::<Result<ProxyServerMsg, Status>>(64);
@@ -3773,6 +3901,9 @@ impl DeployService for DeployServiceImpl {
         let wire_json_ref = wire_json_owned.as_deref();
 
         let ingress = validate_ingress_create(inner)?;
+        if let Some(port) = ingress.listen_tcp {
+            ensure_ingress_tcp_port_available(db, port, None).await?;
+        }
 
         let mut raw = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut raw);
@@ -4045,6 +4176,11 @@ impl DeployService for DeployServiceImpl {
         } else {
             IngressDb::disabled()
         };
+        if update_ingress {
+            if let Some(port) = ingress.listen_tcp {
+                ensure_ingress_tcp_port_available(db, port, Some(&inner.session_id)).await?;
+            }
+        }
 
         let n = db
             .update_grpc_proxy_session_policy(

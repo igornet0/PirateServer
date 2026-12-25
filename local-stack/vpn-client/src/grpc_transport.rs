@@ -139,33 +139,25 @@ pub fn grpc_endpoint_for_board(endpoint: &str, board: &BoardConfig) -> String {
 pub fn grpc_channel_cache_key(endpoint: &str, board: &BoardConfig) -> String {
     let catalog_ep = grpc_endpoint_for_board(endpoint, board);
     format!(
-        "{}|p={}|sni={}|ka={:?}|gp={:?}",
+        "{}|p={}|sni={}|ka={:?}|gp={:?}|bypass={:?}",
         catalog_ep.trim(),
         board.tls_profile.as_deref().unwrap_or(""),
         board
             .grpc_tls_sni
             .as_deref()
+            .or(board.grpc_tls_host.as_deref())
             .map(normalize_tls_sni)
             .filter(|s| !s.is_empty())
             .as_deref()
             .unwrap_or(""),
         board.grpc_keep_alive_interval_secs,
         board.grpc_direct_tls_port,
+        board.grpc_bypass_ip,
     )
 }
 
 fn tls_domain_for_endpoint(endpoint: &str, board: &BoardConfig) -> Result<String, String> {
-    if let Some(s) = board.grpc_tls_sni.as_ref() {
-        let t = normalize_tls_sni(s);
-        if !t.is_empty() {
-            return Ok(t);
-        }
-    }
-    let (_, host, _) = scheme_host_port(endpoint)?;
-    if host.is_empty() {
-        return Err("endpoint has no host for TLS SNI".into());
-    }
-    Ok(host)
+    crate::transport_security::effective_tls_domain(board, endpoint)
 }
 
 /// Build a lazy `Channel` for the given gRPC endpoint and board TLS options.
@@ -189,8 +181,19 @@ pub fn endpoint_channel(endpoint: &str, board: &BoardConfig) -> Result<Channel, 
         return Err("empty gRPC endpoint".into());
     }
 
-    let (connect_base, _full_uri) = grpc_connect_parts(&full_ep)?;
-    let (https, _, _) = scheme_host_port(&full_ep)?;
+    let (mut connect_base, _full_uri) = grpc_connect_parts(&full_ep)?;
+    let (https, _, port) = scheme_host_port(&full_ep)?;
+    if let Some(ip) = board
+        .grpc_bypass_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let connect_port = port.unwrap_or(if https { 443 } else { 80 });
+        let scheme = if https { "https" } else { "http" };
+        connect_base = format!("{scheme}://{ip}:{connect_port}");
+    }
+
     if board.stealth_mode && !https && uses_catalog_grpc_path(board) {
         return Err("stealth_mode requires https:// gRPC endpoint".into());
     }

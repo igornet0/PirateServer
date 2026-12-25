@@ -3,7 +3,9 @@
 use crate::config::normalize_endpoint;
 use crate::connection_manager::ConnectionManager;
 use crate::metrics_collector::TunnelMetrics;
-use crate::grpc_transport::{apply_stealth_metadata, stealth_jitter_before_rpc};
+use crate::grpc_transport::{
+    apply_stealth_metadata, deploy_service_client, deploy_service_endpoint, stealth_jitter_before_rpc,
+};
 use crate::proxy_trace::{compact_grpc_endpoint_for_log, trace_log, ProxyTraceBuffer};
 use crate::routing::resolve_board_for_host;
 use crate::routing_rules::{tunnel_decision, TunnelDecision};
@@ -13,7 +15,6 @@ use deploy_auth::attach_auth_metadata;
 use deploy_proto::deploy::{proxy_client_msg, proxy_server_msg, ProxyClientMsg, ProxyOpen};
 use wire_protocol::parse_subscription_uri;
 use wire_protocol::wire_tunnel_first_chunk;
-use deploy_proto::DeployServiceClient;
 use ed25519_dalek::SigningKey;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
@@ -509,7 +510,7 @@ async fn handle_one_connection(
             return Err(format!("gRPC channel: {e}").into());
         }
     };
-    let mut client = DeployServiceClient::new(channel);
+    let mut client = deploy_service_client(channel, &deploy_service_endpoint(&ep, &board_cfg))?;
 
     let metrics = Arc::new(TunnelMetrics::new());
 

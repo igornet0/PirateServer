@@ -59,6 +59,30 @@ Copy a conf to `~/pirate-vpn.conf` and edit board URL / rules.
 
 Bundled `@anti-torrent` is merged automatically into block lists (no need to add it to `block_json`).
 
+## DNS blocked (connect by IP, domain SNI)
+
+When the shop domain does not resolve (ISP DNS block), the client can still reach the server by IP while keeping TLS SNI, HTTP `Host`, and gRPC catalog paths on the domain:
+
+1. **First pairing** — use `pirate-vpn auth` with the admin bundle once (domain or IP with `--bootstrap-host`).
+2. **Bootstrap JSON** includes `grpc_connect_ips` when the server sets `DEPLOY_GRPC_CONNECT_IPS` in `/etc/pirate-deploy.env`.
+3. **Board by IP**:
+
+```bash
+sudo -E pirate-vpn board \
+  --url https://94.241.172.100/g4xn5nkpoq \
+  --bootstrap-host shop.tgcryptomarket.ru \
+  --settings ~/pirate-vpn.conf
+```
+
+Override / debug env:
+
+| Variable | Role |
+|----------|------|
+| `PIRATE_GRPC_CONNECT_IPS` | Comma-separated fallback IPs when DNS fails |
+| `PIRATE_GRPC_TLS_HOST` | Domain for SNI/Host when URL uses an IP |
+
+After bootstrap, gRPC uses TCP to the pinned IP (`grpc_bypass_ip`) with catalog stealth hostname in the URL; sing-box adds direct routes for all fallback IPs.
+
 ## P2P / BitTorrent
 
 By default, BitTorrent and common torrent tracker hosts do **not** go through the VPN tunnel:

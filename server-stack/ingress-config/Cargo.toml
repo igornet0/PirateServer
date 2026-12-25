@@ -8,6 +8,7 @@ description = "Sing-box JSON generation from grpc_proxy_session ingress fields"
 serde = { workspace = true }
 serde_json = { workspace = true }
 deploy-db = { path = "../deploy-db" }
+deploy-core = { path = "../deploy-core" }
 base64 = { workspace = true }
 hex = { workspace = true }
 rand_core = { workspace = true }
@@ -16,10 +17,16 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs
 clap = { version = "4", features = ["derive", "env"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+chrono = { version = "0.4", features = ["serde"] }
 
 [[bin]]
 name = "ingress-manager"
 path = "src/main.rs"
+
+[[bin]]
+name = "ingress-stats-sync"
+path = "src/stats_sync_main.rs"
 
 [dev-dependencies]
 chrono = { version = "0.4", features = ["clock"] }

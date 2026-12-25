@@ -79,3 +79,34 @@ RUN npm run build
 FROM nginx:1.27-alpine AS nginx-with-ui
 COPY --from=frontend-build /ui/dist /usr/share/nginx/html
 COPY server-stack/deploy/docker/nginx-docker.conf /etc/nginx/conf.d/default.conf
+
+# Debian nginx + nftables + antiddos scripts for Docker Anti-DDoS e2e.
+FROM nginx:1.27-bookworm AS nginx-antiddos-e2e
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nftables python3 curl procps \
+    && rm -rf /var/lib/apt/lists/*
+COPY server-stack/deploy/ubuntu/pirate-antiddos-apply.sh \
+     server-stack/deploy/ubuntu/pirate-antiddos-firewall.sh \
+     server-stack/deploy/ubuntu/pirate-antiddos-fail2ban.sh \
+     /usr/local/lib/pirate/
+RUN chmod +x /usr/local/lib/pirate/pirate-antiddos-*.sh \
+    && rm -f /etc/nginx/conf.d/default.conf
+COPY --from=frontend-build /ui/dist /usr/share/nginx/html
+COPY server-stack/deploy/docker/nginx-antiddos-docker.conf /usr/share/pirate/nginx-site.conf
+COPY server-stack/deploy/docker/entrypoint-antiddos-nginx.sh /usr/local/bin/entrypoint-antiddos-nginx.sh
+RUN chmod +x /usr/local/bin/entrypoint-antiddos-nginx.sh
+ENTRYPOINT ["/usr/local/bin/entrypoint-antiddos-nginx.sh"]
+
+# control-api with passwordless sudo for pirate-antiddos-apply.sh (Docker e2e only).
+FROM runtime-base AS runtime-antiddos-e2e
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends sudo python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && echo 'deploy ALL=(ALL) NOPASSWD: /usr/local/lib/pirate/pirate-antiddos-apply.sh' > /etc/sudoers.d/pirate-antiddos \
+    && chmod 440 /etc/sudoers.d/pirate-antiddos
+COPY server-stack/deploy/ubuntu/pirate-antiddos-apply.sh \
+     server-stack/deploy/ubuntu/pirate-antiddos-firewall.sh \
+     server-stack/deploy/ubuntu/pirate-antiddos-fail2ban.sh \
+     /usr/local/lib/pirate/
+RUN chmod +x /usr/local/lib/pirate/pirate-antiddos-*.sh

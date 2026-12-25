@@ -20,6 +20,7 @@ pub mod display_ingest;
 mod display_stream_prefs;
 pub mod env_editor;
 mod env_paths;
+pub mod service_commands;
 pub mod host_agent;
 mod host_services_compat;
 pub mod host_stats;
@@ -37,6 +38,10 @@ mod stack_tun_remote;
 pub mod status;
 pub mod toolchain_probe;
 pub use env_editor::{read_project_local_env, write_project_local_env, LocalEnvView};
+pub use service_commands::{
+    preview_generated_run_sh, read_project_service_commands, save_project_service_commands,
+    GeneratedRunShPreview, SaveServiceCommandsInput, ServiceCommandsView,
+};
 
 pub use bookmarks::{
     bookmark_by_id, load_bookmarks, remove_bookmark, set_bookmark_host_agent, set_bookmark_label,

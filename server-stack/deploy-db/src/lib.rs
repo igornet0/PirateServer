@@ -36,6 +36,16 @@ impl DeleteProjectDataStats {
     }
 }
 
+/// Pool size for metadata DB (`DEPLOY_DB_MAX_CONNECTIONS`, default 5).
+#[must_use]
+pub fn max_connections_from_env() -> u32 {
+    std::env::var("DEPLOY_DB_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(5)
+}
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error(transparent)]
@@ -55,16 +65,25 @@ pub enum DbStore {
 impl DbStore {
     /// Connect using `postgresql://…` or `sqlite:…` (including `sqlite::memory:`).
     pub async fn connect(database_url: &str) -> Result<Self, DbError> {
+        Self::connect_with_pool_size(database_url, max_connections_from_env()).await
+    }
+
+    /// Connect with an explicit pool size (ingress-stats may use a larger pool).
+    pub async fn connect_with_pool_size(
+        database_url: &str,
+        max_connections: u32,
+    ) -> Result<Self, DbError> {
+        let max_connections = max_connections.max(1);
         let u = database_url.trim();
         if u.starts_with("sqlite:") {
             let pool = SqlitePoolOptions::new()
-                .max_connections(5)
+                .max_connections(max_connections)
                 .connect(u)
                 .await?;
             Ok(Self::Sqlite(pool))
         } else {
             let pool = PgPoolOptions::new()
-                .max_connections(5)
+                .max_connections(max_connections)
                 .connect(u)
                 .await?;
             Ok(Self::Postgres(pool))
@@ -1361,6 +1380,75 @@ impl DbStore {
         Ok(())
     }
 
+    /// Apply multiple traffic increments in one transaction (reduces SQLite lock churn).
+    pub async fn batch_increment_grpc_proxy_session_traffic(
+        &self,
+        deltas: &[GrpcProxyTrafficDelta],
+        last_activity_at: DateTime<Utc>,
+        set_first_open_if_null: Option<DateTime<Utc>>,
+    ) -> Result<(), DbError> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                for d in deltas {
+                    sqlx::query(
+                        r#"
+            UPDATE grpc_proxy_session SET
+              bytes_in = bytes_in + $1,
+              bytes_out = bytes_out + $2,
+              active_ms = active_ms + $3,
+              last_activity_at = $4,
+              first_open_at = COALESCE(first_open_at, $5)
+            WHERE session_id = $6 AND client_pubkey_b64 = $7 AND revoked = FALSE
+            "#,
+                    )
+                    .bind(d.delta_in as i64)
+                    .bind(d.delta_out as i64)
+                    .bind(d.active_ms_delta)
+                    .bind(last_activity_at)
+                    .bind(set_first_open_if_null)
+                    .bind(&d.session_id)
+                    .bind(&d.client_pubkey_b64)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+            }
+            Self::Sqlite(pool) => {
+                let la = last_activity_at.to_rfc3339();
+                let fo = set_first_open_if_null.map(|t| t.to_rfc3339());
+                let mut tx = pool.begin().await?;
+                for d in deltas {
+                    sqlx::query(
+                        r#"
+            UPDATE grpc_proxy_session SET
+              bytes_in = bytes_in + $1,
+              bytes_out = bytes_out + $2,
+              active_ms = active_ms + $3,
+              last_activity_at = $4,
+              first_open_at = COALESCE(first_open_at, $5)
+            WHERE session_id = $6 AND client_pubkey_b64 = $7 AND revoked = 0
+            "#,
+                    )
+                    .bind(d.delta_in as i64)
+                    .bind(d.delta_out as i64)
+                    .bind(d.active_ms_delta)
+                    .bind(&la)
+                    .bind(&fo)
+                    .bind(&d.session_id)
+                    .bind(&d.client_pubkey_b64)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                tx.commit().await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn revoke_grpc_proxy_session(
         &self,
         session_id: &str,
@@ -1494,6 +1582,84 @@ impl DbStore {
         Ok(n)
     }
 
+    /// Active (non-revoked) ingress session already bound to TCP `port`, if any.
+    pub async fn find_active_ingress_tcp_port_conflict(
+        &self,
+        port: i32,
+        exclude_session_id: Option<&str>,
+    ) -> Result<Option<IngressPortConflict>, DbError> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            session_id: String,
+            board_label: String,
+            ingress_listen_port: i32,
+        }
+        #[derive(sqlx::FromRow)]
+        struct RowSqlite {
+            session_id: String,
+            board_label: String,
+            ingress_listen_port: i64,
+        }
+        let base = r#"
+            SELECT session_id, board_label, ingress_listen_port
+            FROM grpc_proxy_session
+            WHERE revoked = $1
+              AND ingress_protocol IS NOT NULL
+              AND ingress_listen_port = $2
+        "#;
+        let row = match (self, exclude_session_id) {
+            (Self::Postgres(pool), None) => {
+                let q = format!("{base} LIMIT 1");
+                sqlx::query_as::<_, Row>(&q)
+                    .bind(false)
+                    .bind(port)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            (Self::Postgres(pool), Some(ex)) => {
+                let q = format!("{base} AND session_id != $3 LIMIT 1");
+                sqlx::query_as::<_, Row>(&q)
+                    .bind(false)
+                    .bind(port)
+                    .bind(ex)
+                    .fetch_optional(pool)
+                    .await?
+            }
+            (Self::Sqlite(pool), None) => {
+                let q = format!("{base} LIMIT 1");
+                sqlx::query_as::<_, RowSqlite>(&q)
+                    .bind(0i64)
+                    .bind(port as i64)
+                    .fetch_optional(pool)
+                    .await?
+                    .map(|r| Row {
+                        session_id: r.session_id,
+                        board_label: r.board_label,
+                        ingress_listen_port: r.ingress_listen_port as i32,
+                    })
+            }
+            (Self::Sqlite(pool), Some(ex)) => {
+                let q = format!("{base} AND session_id != $3 LIMIT 1");
+                sqlx::query_as::<_, RowSqlite>(&q)
+                    .bind(0i64)
+                    .bind(port as i64)
+                    .bind(ex)
+                    .fetch_optional(pool)
+                    .await?
+                    .map(|r| Row {
+                        session_id: r.session_id,
+                        board_label: r.board_label,
+                        ingress_listen_port: r.ingress_listen_port as i32,
+                    })
+            }
+        };
+        Ok(row.map(|r| IngressPortConflict {
+            session_id: r.session_id,
+            board_label: r.board_label,
+            ingress_listen_port: r.ingress_listen_port,
+        }))
+    }
+
     pub async fn fetch_grpc_proxy_session_by_id_only(
         &self,
         session_id: &str,
@@ -1619,6 +1785,80 @@ impl DbStore {
                     .collect())
             }
         }
+    }
+
+    /// Count rows; `revoked_filter` None = all rows.
+    pub async fn count_grpc_proxy_sessions(
+        &self,
+        revoked_filter: Option<bool>,
+    ) -> Result<i64, DbError> {
+        match (self, revoked_filter) {
+            (Self::Postgres(pool), None) => {
+                let row: (i64,) =
+                    sqlx::query_as("SELECT COUNT(*)::bigint FROM grpc_proxy_session")
+                        .fetch_one(pool)
+                        .await?;
+                Ok(row.0)
+            }
+            (Self::Postgres(pool), Some(rev)) => {
+                let row: (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*)::bigint FROM grpc_proxy_session WHERE revoked = $1",
+                )
+                .bind(rev)
+                .fetch_one(pool)
+                .await?;
+                Ok(row.0)
+            }
+            (Self::Sqlite(pool), None) => {
+                let row: (i64,) =
+                    sqlx::query_as("SELECT COUNT(*) FROM grpc_proxy_session")
+                        .fetch_one(pool)
+                        .await?;
+                Ok(row.0)
+            }
+            (Self::Sqlite(pool), Some(rev)) => {
+                let rev_i: i64 = if rev { 1 } else { 0 };
+                let row: (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM grpc_proxy_session WHERE revoked = ?1",
+                )
+                .bind(rev_i)
+                .fetch_one(pool)
+                .await?;
+                Ok(row.0)
+            }
+        }
+    }
+
+    /// Paginate all non-revoked sessions up to `max_total` (ingress-manager / stats-sync).
+    pub async fn list_all_grpc_proxy_sessions_capped(
+        &self,
+        max_total: usize,
+        revoked_filter: Option<bool>,
+    ) -> Result<Vec<GrpcProxySessionRow>, DbError> {
+        let max_total = max_total.max(1);
+        let page_size = 500i64;
+        let mut all = Vec::new();
+        let mut offset = 0i64;
+        loop {
+            let page = self
+                .list_grpc_proxy_sessions_page(page_size, offset, revoked_filter)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            let n = page.len();
+            for row in page {
+                if all.len() >= max_total {
+                    return Ok(all);
+                }
+                all.push(row);
+            }
+            offset += n as i64;
+            if n < page_size as usize {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn update_grpc_proxy_session_policy(
@@ -2088,6 +2328,14 @@ impl TryFrom<SslCertificateRowSqlite> for SslCertificateRow {
     }
 }
 
+/// Another active ingress session already uses this TCP listen port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngressPortConflict {
+    pub session_id: String,
+    pub board_label: String,
+    pub ingress_listen_port: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimGrpcProxySessionResult {
     Claimed { session_id: String },
@@ -2097,6 +2345,16 @@ pub enum ClaimGrpcProxySessionResult {
     Revoked,
     Expired,
     InvalidPubkey,
+}
+
+/// Traffic delta for a single session (ingress-stats batch flush).
+#[derive(Debug, Clone)]
+pub struct GrpcProxyTrafficDelta {
+    pub session_id: String,
+    pub client_pubkey_b64: String,
+    pub delta_in: u64,
+    pub delta_out: u64,
+    pub active_ms_delta: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
@@ -2375,6 +2633,63 @@ mod grpc_session_tests {
             .expect("agg");
         assert_eq!(agg.len(), 1);
         assert_eq!(agg[0].client_pubkey_b64, "abckey");
+    }
+
+    #[tokio::test]
+    async fn ingress_tcp_port_conflict_sqlite() {
+        use chrono::Utc;
+
+        let db = DbStore::connect("sqlite::memory:").await.expect("connect");
+        db.migrate().await.expect("migrate");
+        let expires = Utc::now() + chrono::Duration::days(1);
+        let cfg = r#"{"users":[{"uuid":"x","flow":""}]}"#;
+        let sid_a = db
+            .insert_grpc_proxy_session(
+                "",
+                "board-a",
+                "hash",
+                "sub",
+                "pub1",
+                "slug",
+                "item",
+                expires,
+                "{}",
+                None,
+                None,
+                Some(1),
+                Some(37559),
+                None,
+                Some(cfg),
+                None,
+                1,
+            )
+            .await
+            .expect("insert a");
+
+        let conflict = db
+            .find_active_ingress_tcp_port_conflict(37559, None)
+            .await
+            .expect("find")
+            .expect("conflict");
+        assert_eq!(conflict.session_id, sid_a);
+        assert_eq!(conflict.board_label, "board-a");
+
+        assert!(
+            db.find_active_ingress_tcp_port_conflict(37559, Some(&sid_a))
+                .await
+                .expect("exclude self")
+                .is_none()
+        );
+
+        db.revoke_grpc_proxy_session_by_id(&sid_a)
+            .await
+            .expect("revoke");
+        assert!(
+            db.find_active_ingress_tcp_port_conflict(37559, None)
+                .await
+                .expect("after revoke")
+                .is_none()
+        );
     }
 }
 

@@ -543,6 +543,14 @@ PY
   echo "JSON report written to $REPORT_JSON"
 fi
 
+if [[ "${EXPECT_RATE_LIMIT:-0}" == "1" ]]; then
+  if [[ "$RL_ANY" != "1" ]]; then
+    echo "[FAIL] EXPECT_RATE_LIMIT=1 but no rate limiting detected (429/503)"
+    exit 1
+  fi
+  echo "[OK] EXPECT_RATE_LIMIT=1 satisfied (429/503 shedding observed)"
+  exit 0
+fi
 if [[ "$UNST_ANY" == "1" ]]; then
   exit 1
 fi

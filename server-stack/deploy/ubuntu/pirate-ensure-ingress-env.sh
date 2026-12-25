@@ -42,8 +42,10 @@ INGRESS_OUTPUT=/etc/sing-box/config.json
 INGRESS_LISTEN_ADDRESS=${listen_addr}
 INGRESS_TLS_CERT_DIR=/etc/sing-box/certs
 INGRESS_LOG_LEVEL=info
-INGRESS_RELOAD_CMD="systemctl reload-or-restart pirate-sing-box"
+INGRESS_RELOAD_CMD="/usr/local/lib/pirate/pirate-singbox-reload.sh"
 PIRATE_SINGBOX_VERSION=${DEFAULT_SINGBOX_VERSION}
+INGRESS_CLASH_API_LISTEN=127.0.0.1:19090
+INGRESS_STATS_STATE_PATH=/var/lib/pirate/ingress-stats-state.json
 EOF
   } >"$ENV"
   chmod 0640 "$ENV"
@@ -60,15 +62,20 @@ else
   grep -qE '^INGRESS_LISTEN_ADDRESS=' "$tmp" || echo "INGRESS_LISTEN_ADDRESS=0.0.0.0" >>"$tmp"
   grep -qE '^INGRESS_TLS_CERT_DIR=' "$tmp" || echo "INGRESS_TLS_CERT_DIR=/etc/sing-box/certs" >>"$tmp"
   grep -qE '^INGRESS_LOG_LEVEL=' "$tmp" || echo "INGRESS_LOG_LEVEL=info" >>"$tmp"
-  grep -qE '^INGRESS_RELOAD_CMD=' "$tmp" || echo 'INGRESS_RELOAD_CMD="systemctl reload-or-restart pirate-sing-box"' >>"$tmp"
+  grep -qE '^INGRESS_RELOAD_CMD=' "$tmp" || echo 'INGRESS_RELOAD_CMD="/usr/local/lib/pirate/pirate-singbox-reload.sh"' >>"$tmp"
   grep -qE '^PIRATE_SINGBOX_VERSION=' "$tmp" || echo "PIRATE_SINGBOX_VERSION=${DEFAULT_SINGBOX_VERSION}" >>"$tmp"
+  grep -qE '^INGRESS_CLASH_API_LISTEN=' "$tmp" || echo "INGRESS_CLASH_API_LISTEN=127.0.0.1:19090" >>"$tmp"
+  grep -qE '^INGRESS_STATS_STATE_PATH=' "$tmp" || echo "INGRESS_STATS_STATE_PATH=/var/lib/pirate/ingress-stats-state.json" >>"$tmp"
   install -m 0640 -o root -g pirate "$tmp" "$ENV"
   rm -f "$tmp"
 fi
 
 # Older bundles wrote an unquoted INGRESS_RELOAD_CMD; sourcing then runs `reload-or-restart` as a command.
 if [[ -f "$ENV" ]] && grep -qE '^INGRESS_RELOAD_CMD=systemctl reload-or-restart pirate-sing-box$' "$ENV" 2>/dev/null; then
-  sed -i 's|^INGRESS_RELOAD_CMD=systemctl reload-or-restart pirate-sing-box$|INGRESS_RELOAD_CMD="systemctl reload-or-restart pirate-sing-box"|' "$ENV"
+  sed -i 's|^INGRESS_RELOAD_CMD=systemctl reload-or-restart pirate-sing-box$|INGRESS_RELOAD_CMD="/usr/local/lib/pirate/pirate-singbox-reload.sh"|' "$ENV"
+fi
+if [[ -f "$ENV" ]] && grep -qE '^INGRESS_RELOAD_CMD="systemctl restart pirate-sing-box"$' "$ENV" 2>/dev/null; then
+  sed -i 's|^INGRESS_RELOAD_CMD="systemctl restart pirate-sing-box"$|INGRESS_RELOAD_CMD="/usr/local/lib/pirate/pirate-singbox-reload.sh"|' "$ENV"
 fi
 
 # Apply install-time overrides from host-service env (sudo SETENV).

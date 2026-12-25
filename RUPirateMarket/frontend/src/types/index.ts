@@ -4,6 +4,10 @@ export interface User {
   name: string;
   role: string;
   is_active: boolean;
+  is_creator?: boolean;
+  bio?: string;
+  avatar_url?: string;
+  wallet_address?: string;
   created_at: string;
 }
 
@@ -19,7 +23,13 @@ export interface Category {
   slug: string;
   description?: string;
   image_url?: string;
+  kind?: string;
 }
+
+export type ProductType = 'digital_asset' | 'canvas' | 'collection' | 'bundle';
+export type EditionType = 'unlimited' | 'limited' | 'one_of_one';
+export type LicenseCode = 'personal' | 'commercial' | 'extended' | 'exclusive';
+export type OwnershipStatus = 'active' | 'listed' | 'transferred' | 'revoked';
 
 export interface Product {
   id: string;
@@ -34,6 +44,17 @@ export interface Product {
   featured: boolean;
   trending: boolean;
   is_new: boolean;
+  creator_id?: string;
+  product_type?: ProductType | string;
+  status?: string;
+  version?: string;
+  total_size_bytes?: number;
+  sales_count?: number;
+  download_count?: number;
+  view_count?: number;
+  like_count?: number;
+  secondary_royalty_bps?: number;
+  transferable?: boolean;
   created_at: string;
 }
 
@@ -58,7 +79,106 @@ export interface ProductDetail {
   featured: boolean;
   trending: boolean;
   is_new: boolean;
+  creator_id?: string;
+  product_type?: ProductType | string;
+  status?: string;
+  version?: string;
+  total_size_bytes?: number;
+  sales_count?: number;
+  download_count?: number;
+  view_count?: number;
+  like_count?: number;
+  secondary_royalty_bps?: number;
+  transferable?: boolean;
   images: ProductImage[];
+}
+
+export interface LicenseTier {
+  id: string;
+  code: LicenseCode | string;
+  name: string;
+  description?: string;
+  price: string;
+  currency: string;
+  transferable: boolean;
+}
+
+export interface Edition {
+  id: string;
+  name: string;
+  edition_type: EditionType | string;
+  max_supply?: number;
+  sold_count: number;
+  remaining?: number;
+  primary_price: string;
+  currency: string;
+  is_active: boolean;
+  licenses: LicenseTier[];
+}
+
+export interface Ownership {
+  id: string;
+  product_id: string;
+  product_name: string;
+  edition_id: string;
+  license_tier_id: string;
+  license_code: string;
+  serial_number?: number;
+  max_supply?: number;
+  status: OwnershipStatus | string;
+  transferable: boolean;
+  acquired_via: string;
+  acquired_at: string;
+  listed_price?: string;
+  currency?: string;
+}
+
+export interface ResaleListing {
+  id: string;
+  ownership_id: string;
+  seller_id: string;
+  price: string;
+  currency: string;
+  status: string;
+  created_at: string;
+}
+
+export interface Canvas {
+  id: string;
+  product_id: string;
+  title: string;
+  rows: number;
+  cols: number;
+  cell_price: string;
+  currency: string;
+  status: string;
+}
+
+export interface CanvasCell {
+  id: string;
+  canvas_id: string;
+  row_index: number;
+  col_index: number;
+  ownership_id?: string;
+  image_url?: string;
+}
+
+export interface CreatorDashboardStats {
+  sales_total: string;
+  products_count: number;
+  orders_count: number;
+  downloads_count: number;
+  balance: string;
+  currency: string;
+}
+
+export interface SaleSplitPreview {
+  price: string;
+  marketplace_fee: string;
+  creator_royalty: string;
+  seller_proceeds: string;
+  marketplace_fee_bps: number;
+  creator_royalty_bps: number;
 }
 
 export interface PaginatedResponse<T> {

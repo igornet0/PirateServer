@@ -111,7 +111,6 @@ restart)
   meilisearch) systemctl restart pirate-meilisearch ;;
   sing_box_ingress)
     bash "$DIR/pirate-ingress-reload.sh"
-    systemctl reload-or-restart pirate-sing-box.service
     ;;
   *) die "restart not supported for: $ID" ;;
   esac

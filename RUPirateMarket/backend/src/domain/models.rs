@@ -21,6 +21,10 @@ pub struct User {
     pub name: String,
     pub role_id: i32,
     pub is_active: bool,
+    pub is_creator: bool,
+    pub bio: Option<String>,
+    pub avatar_url: Option<String>,
+    pub wallet_address: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -32,6 +36,10 @@ pub struct UserPublic {
     pub name: String,
     pub role: String,
     pub is_active: bool,
+    pub is_creator: bool,
+    pub bio: Option<String>,
+    pub avatar_url: Option<String>,
+    pub wallet_address: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -43,10 +51,13 @@ impl UserPublic {
             name: user.name,
             role: role_name.to_string(),
             is_active: user.is_active,
+            is_creator: user.is_creator,
+            bio: user.bio,
+            avatar_url: user.avatar_url,
+            wallet_address: user.wallet_address,
             created_at: user.created_at,
         }
     }
-
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
@@ -56,6 +67,7 @@ pub struct Category {
     pub slug: String,
     pub description: Option<String>,
     pub image_url: Option<String>,
+    pub kind: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -74,6 +86,17 @@ pub struct Product {
     pub featured: bool,
     pub trending: bool,
     pub is_new: bool,
+    pub creator_id: Option<Uuid>,
+    pub product_type: String,
+    pub status: String,
+    pub version: String,
+    pub total_size_bytes: i64,
+    pub sales_count: i32,
+    pub download_count: i32,
+    pub view_count: i32,
+    pub like_count: i32,
+    pub secondary_royalty_bps: i32,
+    pub transferable: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -129,6 +152,12 @@ pub struct Order {
     pub customer_phone: Option<String>,
     pub shipping_address: String,
     pub payment_method: String,
+    pub order_kind: String,
+    pub currency: String,
+    pub marketplace_fee: Decimal,
+    pub creator_royalty: Decimal,
+    pub seller_proceeds: Decimal,
+    pub payment_ref: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -140,6 +169,13 @@ pub struct OrderItem {
     pub product_id: Uuid,
     pub quantity: i32,
     pub price: Decimal,
+    pub edition_id: Option<Uuid>,
+    pub license_tier_id: Option<Uuid>,
+    pub resale_listing_id: Option<Uuid>,
+    pub marketplace_fee: Decimal,
+    pub creator_royalty: Decimal,
+    pub seller_proceeds: Decimal,
+    pub seller_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 

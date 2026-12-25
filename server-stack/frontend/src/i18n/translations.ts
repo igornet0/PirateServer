@@ -58,7 +58,7 @@ export const TRANSLATIONS = {
     "inbounds.trafficOut": "Outbound limit (bytes, -1 = unlimited)",
     "inbounds.maxConcurrentDevices": "Max concurrent devices (empty = server default)",
     "inbounds.fieldHelp.maxConcurrentDevices":
-      "Cap on simultaneous proxy tunnels for this session (gRPC and public ingress). Leave empty to use the server default (DEPLOY_DEFAULT_MAX_DEVICES_PER_SESSION, usually 10). Use -1 for unlimited.",
+      "Cap on simultaneous tunnels per session. gRPC ProxyTunnel enforces this at connect time; sing-box ingress enforces via stats sync (~30s). Leave empty for server default (DEPLOY_DEFAULT_MAX_DEVICES_PER_SESSION, default 128). Use -1 for unlimited.",
     "inbounds.maxDevicesInvalid": "Max concurrent devices must be empty, -1 (unlimited), or a non-negative number.",
     "inbounds.recipientPubkey": "Recipient client key (optional)",
     "inbounds.create": "Create",
@@ -97,7 +97,7 @@ export const TRANSLATIONS = {
     "inbounds.socksUser": "SOCKS5 user (optional)",
     "inbounds.ingressEnable": "Public ingress (sing-box)",
     "inbounds.fieldHelp.ingressEnable":
-      "When enabled, the host runs a sing-box inbound listener (port, protocol, TLS) so clients can connect directly to this server instead of only through the deploy gRPC tunnel. Requires valid ingress JSON and optional TLS; the control plane stores the config and reloads sing-box.",
+      "When enabled, the host runs a sing-box inbound listener (port, protocol, TLS) so clients can connect directly (Happ, v2rayNG). Traffic and active time are synced into the session row every ~30s via ingress-stats-sync (Clash API). Requires valid ingress JSON and optional TLS.",
     "inbounds.ingressProtocol": "Ingress protocol",
     "inbounds.ingressPort": "Listen port",
     "inbounds.ingressUdp": "UDP port (optional)",
@@ -627,7 +627,7 @@ export const TRANSLATIONS = {
     "inbounds.trafficOut": "Лимит исходящего (байт, -1 = без лимита)",
     "inbounds.maxConcurrentDevices": "Макс. одновременных устройств (пусто = по умолчанию на сервере)",
     "inbounds.fieldHelp.maxConcurrentDevices":
-      "Лимит одновременных туннелей для этой сессии (gRPC и публичный ingress). Пусто — значение по умолчанию на сервере (DEPLOY_DEFAULT_MAX_DEVICES_PER_SESSION, обычно 10). −1 — без лимита.",
+      "Лимит одновременных туннелей для сессии. gRPC проверяет при подключении; sing-box ingress — через stats sync (~30 с). Пусто — дефолт сервера (DEPLOY_DEFAULT_MAX_DEVICES_PER_SESSION, по умолчанию 128). −1 — без лимита.",
     "inbounds.maxDevicesInvalid":
       "Макс. устройств: пусто, −1 (без лимита) или неотрицательное число.",
     "inbounds.recipientPubkey": "Ключ клиента-получателя (необязательно)",
@@ -667,7 +667,7 @@ export const TRANSLATIONS = {
     "inbounds.socksUser": "Пользователь SOCKS5 (необязательно)",
     "inbounds.ingressEnable": "Публичный ingress (sing-box)",
     "inbounds.fieldHelp.ingressEnable":
-      "Если включено, на хосте поднимается sing-box inbound (порт, протокол, при необходимости TLS) — клиенты подключаются к этому серверу напрямую, а не только через туннель deploy по gRPC. Нужны корректные JSON полей ingress/TLS; конфигурация сохраняется в control plane и перезагружает sing-box.",
+      "Если включено, на хосте поднимается sing-box inbound (порт, протокол, TLS) — клиенты подключаются напрямую (Happ, v2rayNG). Трафик и активное время пишутся в строку сессии примерно раз в 30 с через ingress-stats-sync (Clash API). Нужны корректные JSON ingress/TLS.",
     "inbounds.ingressProtocol": "Протокол ingress",
     "inbounds.ingressPort": "Порт прослушивания",
     "inbounds.ingressUdp": "UDP-порт (необязательно)",

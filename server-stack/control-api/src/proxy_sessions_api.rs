@@ -654,6 +654,20 @@ pub async fn api_proxy_sessions_create(
 ) -> Result<Json<CreateProxySessionResponse>, ApiError> {
     check_api_bearer(&state, &headers)?;
     let project_id = project_or_default(&q.project);
+    if body.ingress.is_some() {
+        if let Some(db) = state.plane.db.as_deref() {
+            let max = ingress_config::ingress_max_sessions_from_env();
+            let count = db
+                .count_grpc_proxy_sessions(Some(false))
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            if count as usize >= max {
+                return Err(ApiError::bad_request(format!(
+                    "ingress session cap reached ({max} active sessions); revoke unused sessions or raise INGRESS_MAX_SESSIONS"
+                )));
+            }
+        }
+    }
     let project_id_for_status = project_id.clone();
     let board_label = body.board_label.clone();
     let policy = policy_in_to_proto(body.policy)?;
@@ -1043,6 +1057,8 @@ pub struct PirateBootstrapOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc_tls_sni: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_connect_ips: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub grpc_keep_alive_interval_secs: Option<u64>,
     pub session_id: String,
     pub board_label: String,
@@ -1171,6 +1187,7 @@ fn bootstrap_out_from_row(state: &ApiState, row: &GrpcProxySessionRow, subscript
         stealth_mode: Some(true),
         transport_mode: Some("tcp".to_string()),
         grpc_tls_sni: Some(traffic_tls_sni(state, &traffic_base)),
+        grpc_connect_ips: state.grpc_connect_ips.clone(),
         grpc_keep_alive_interval_secs: Some(30),
         session_id: row.session_id.clone(),
         board_label: row.board_label.clone(),

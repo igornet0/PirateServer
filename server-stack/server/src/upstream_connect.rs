@@ -113,7 +113,7 @@ pub async fn open_upstream_udp(
     port: u16,
 ) -> Result<(UdpSocket, SocketAddr), UpstreamConnectError> {
     let prefer_v6 = prefer_ipv6_from_env();
-    let resolved = resolve_connect_host(host);
+    let resolved = resolve_connect_host(host, port);
     let target = resolve_udp_target(&resolved, port, prefer_v6).await?;
     let socket = UdpSocket::bind("0.0.0.0:0")
         .await
@@ -136,7 +136,7 @@ pub(crate) fn accept_udp_reply(expected: SocketAddr, from: SocketAddr) -> bool {
 pub async fn connect_upstream_udp(host: &str, port: u16) -> Result<UdpSocket, UpstreamConnectError> {
     let timeout = tunnel_admission::connect_timeout_from_env();
     let prefer_v6 = prefer_ipv6_from_env();
-    let resolved = resolve_connect_host(host);
+    let resolved = resolve_connect_host(host, port);
     let target = resolve_udp_target(&resolved, port, prefer_v6).await?;
 
     let socket = UdpSocket::bind("0.0.0.0:0")
@@ -188,8 +188,19 @@ impl UpstreamConnectError {
     }
 }
 
-/// IP → hostname map from `DEPLOY_PROXY_HOSTNAME_FALLBACK_JSON`.
-pub fn resolve_connect_host(host: &str) -> String {
+/// Whether Telegram DC IP→hostname rewrite applies for this destination port.
+///
+/// MTProto uses `:5222` to specific DC IPs; `web.telegram.org:5222` is not a valid endpoint
+/// on many EU hosts. Fallback is for HTTPS/web egress (443/80) where DNS may yield IPv6.
+fn hostname_fallback_applies(port: u16) -> bool {
+    matches!(port, 80 | 443)
+}
+
+/// IP → hostname map from `DEPLOY_PROXY_HOSTNAME_FALLBACK_JSON` (ports 80/443 only).
+pub fn resolve_connect_host(host: &str, port: u16) -> String {
+    if !hostname_fallback_applies(port) {
+        return host.trim().to_string();
+    }
     hostname_fallback(host).unwrap_or_else(|| host.trim().to_string())
 }
 
@@ -273,10 +284,14 @@ mod tests {
     #[test]
     fn default_telegram_dc_fallback_without_env() {
         assert_eq!(
-            resolve_connect_host("194.221.250.50"),
+            resolve_connect_host("194.221.250.50", 443),
             "web.telegram.org"
         );
-        assert_eq!(resolve_connect_host("example.com"), "example.com");
+        assert_eq!(
+            resolve_connect_host("194.221.250.50", 5222),
+            "194.221.250.50"
+        );
+        assert_eq!(resolve_connect_host("example.com", 443), "example.com");
     }
 
     #[test]

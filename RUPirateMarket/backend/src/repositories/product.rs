@@ -165,6 +165,30 @@ impl ProductRepository {
             .await?;
         }
 
+        // Default unlimited edition + personal license for new catalog items
+        let edition_id: Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO editions (product_id, name, edition_type, max_supply, primary_price, currency)
+            VALUES ($1, 'Standard', 'unlimited', NULL, $2, 'USD')
+            RETURNING id
+            "#,
+        )
+        .bind(product.id)
+        .bind(price)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO license_tiers (edition_id, code, name, description, price, currency, transferable, sort_order)
+            VALUES ($1, 'personal', 'Personal', 'Personal use license', $2, 'USD', TRUE, 0)
+            "#,
+        )
+        .bind(edition_id)
+        .bind(price)
+        .execute(&mut *tx)
+        .await?;
+
         tx.commit().await?;
 
         self.find_by_id(product.id)

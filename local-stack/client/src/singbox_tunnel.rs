@@ -177,25 +177,34 @@ fn board_http_port() -> u16 {
 }
 
 /// Loopback + gRPC host IP — direct outbound so board/DNS/gRPC do not hairpin via TUN.
-fn singbox_direct_bypass_cidrs(grpc_endpoint: Option<&str>, bypass_ip: Option<&str>) -> Vec<String> {
+fn singbox_direct_bypass_cidrs(
+    grpc_endpoint: Option<&str>,
+    bypass_ip: Option<&str>,
+    connect_ips: &[String],
+) -> Vec<String> {
     let mut cidrs = vec!["127.0.0.0/8".to_string()];
-    if let Some(ip) = bypass_ip.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(parsed) = ip.parse::<std::net::IpAddr>() {
+    let mut push_ip = |ip: &str| {
+        let t = ip.trim();
+        if t.is_empty() {
+            return;
+        }
+        if let Ok(parsed) = t.parse::<std::net::IpAddr>() {
             match parsed {
                 std::net::IpAddr::V4(v4) => cidrs.push(format!("{v4}/32")),
                 std::net::IpAddr::V6(v6) => cidrs.push(format!("{v6}/128")),
             }
         }
+    };
+    if let Some(ip) = bypass_ip {
+        push_ip(ip);
+    }
+    for ip in connect_ips {
+        push_ip(ip);
     }
     if let Some(ep) = grpc_endpoint {
         if let Ok((_, host, _)) = crate::transport_security::scheme_host_port(ep) {
             let h = host.trim().trim_matches(|c| c == '[' || c == ']');
-            if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-                match ip {
-                    std::net::IpAddr::V4(v4) => cidrs.push(format!("{v4}/32")),
-                    std::net::IpAddr::V6(v6) => cidrs.push(format!("{v6}/128")),
-                }
-            }
+            push_ip(h);
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -302,7 +311,7 @@ pub fn build_singbox_config(
     udp_relay_mode: &str,
     udp_relay_port: u16,
 ) -> serde_json::Value {
-    let direct_bypass = singbox_direct_bypass_cidrs(grpc_endpoint, None);
+    let direct_bypass = singbox_direct_bypass_cidrs(grpc_endpoint, None, &[]);
     let split_active = split_tunnel.map(CompiledDefaultRules::our_has_rules).unwrap_or(false);
 
     let mut route_rules = vec![
@@ -605,6 +614,7 @@ pub async fn run_singbox_tunnel(
     for cidr in singbox_direct_bypass_cidrs(
         Some(&grpc_transport_ep),
         grpc_transport_board.grpc_bypass_ip.as_deref(),
+        grpc_transport_board.grpc_connect_ips.as_deref().unwrap_or(&[]),
     ) {
         if cidr != "127.0.0.0/8" {
             eprintln!("pirate-vpn board sing-box: direct route {cidr} (gRPC hairpin bypass)");

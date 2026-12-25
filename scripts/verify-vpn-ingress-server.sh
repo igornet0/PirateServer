@@ -36,6 +36,9 @@ done
 echo "==> control-api sing_box_ingress"
 if strings /usr/local/bin/control-api 2>/dev/null | grep -q sing_box_ingress; then
   ok "control-api binary includes sing_box_ingress"
+elif systemctl is-active --quiet pirate-sing-box 2>/dev/null \
+  && [[ -x /usr/local/bin/ingress-manager ]]; then
+  warn "control-api binary is old (no sing_box_ingress in API) — sing-box already running; OTA + restart control-api for dashboard host-services"
 else
   bad "control-api missing sing_box_ingress — upload server-stack OTA and: sudo systemctl restart control-api"
 fi
@@ -75,10 +78,10 @@ else
 fi
 
 echo "==> nginx :443 http2 (required for gRPC on catalog path)"
-if grep -r 'http2 on' /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | grep -q .; then
-  ok "nginx enables HTTP/2 (http2 on)"
+if grep -rE 'http2 on|listen[[:space:]].*http2' /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null | grep -q .; then
+  ok "nginx enables HTTP/2 (http2 on or listen ... http2)"
 else
-  bad "nginx missing http2 on — gRPC catalog path on :443 will return 500/405 HTML"
+  bad "nginx missing HTTP/2 on :443 — gRPC catalog path may return 500/405 HTML"
 fi
 
 echo "==> live gRPC probes ($PUBLIC_HOST)"
@@ -161,9 +164,37 @@ print(' '.join(str(p) for p in ports))
     else
       warn "no inbounds in sing-box config (no ingress sessions in DB?)"
     fi
+    if command -v python3 >/dev/null 2>&1; then
+      if python3 -c "
+import json, sys
+with open('/etc/sing-box/config.json') as f:
+    d=json.load(f)
+clash=d.get('experimental',{}).get('clash_api',{})
+if not clash.get('external_controller'):
+    sys.exit(1)
+" 2>/dev/null; then
+        ok "sing-box config includes experimental.clash_api (ingress stats)"
+      elif [[ -x /usr/local/bin/ingress-stats-sync ]]; then
+        bad "sing-box config missing experimental.clash_api — run: sudo /usr/local/lib/pirate/pirate-ingress-reload.sh"
+      else
+        warn "sing-box config missing clash_api (optional until ingress-stats-sync is installed)"
+      fi
+    fi
   fi
 else
   warn "/etc/sing-box/config.json missing"
+fi
+
+if [[ -x /usr/local/bin/ingress-stats-sync ]]; then
+  ok "ingress-stats-sync binary present"
+  if systemctl is-enabled --quiet pirate-ingress-stats.timer 2>/dev/null; then
+    ok "pirate-ingress-stats.timer enabled"
+  elif systemctl is-active --quiet pirate-sing-box 2>/dev/null; then
+    warn "pirate-ingress-stats.timer not enabled — run: sudo systemctl enable --now pirate-ingress-stats.timer"
+  fi
+else
+  warn "ingress-stats-sync missing — public ingress traffic is not metered until OTA bundle is applied"
+  echo "    install: sudo bash /usr/local/lib/pirate/pirate-install-ingress-stats.sh (after OTA)"
 fi
 
 DB="${DATABASE_URL:-sqlite:///var/lib/pirate/deploy/deploy.db}"

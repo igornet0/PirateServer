@@ -110,6 +110,9 @@ enum Commands {
         session_token: Option<String>,
         #[arg(long)]
         settings: Option<PathBuf>,
+        /// Domain for TLS SNI / HTTP Host when `--url` uses an IP bootstrap link.
+        #[arg(long = "bootstrap-host")]
+        bootstrap_host: Option<String>,
     },
     #[command(name = "test-proxy", args_conflicts_with_subcommands = true)]
     TestProxy {
@@ -230,6 +233,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             board,
             session_token,
             settings,
+            bootstrap_host,
         } => {
             run_board(
                 &cli,
@@ -243,6 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 board,
                 session_token,
                 settings,
+                bootstrap_host,
             )
             .await?;
         }
@@ -338,6 +343,7 @@ async fn run_board(
     board: &Option<String>,
     session_token: &Option<String>,
     settings: &Option<PathBuf>,
+    bootstrap_host: &Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     vpn_client::config::prepare_sudo_board_env();
     let settings_path = settings
@@ -354,8 +360,14 @@ async fn run_board(
     let mut session_token_eff = resolved_token.or_else(|| session_token.clone());
     let mut board_eff = resolved_board.or_else(|| board.clone());
 
-    let grpc_raw = if bootstrap_apply::is_bootstrap_launch_url(&raw) {
-        let json = bootstrap_apply::load_json_from_file_or_url(None, Some(&raw))
+    let grpc_raw = if bootstrap_apply::is_bootstrap_launch_url_with_host(
+        &raw,
+        bootstrap_host.as_deref(),
+    ) {
+        let fetch_opts = bootstrap_apply::BootstrapFetchOpts {
+            tls_host: bootstrap_host.clone(),
+        };
+        let json = bootstrap_apply::load_json_with_opts(None, Some(&raw), &fetch_opts)
             .await
             .unwrap_or_else(|e| {
                 eprintln!("bootstrap: {e}");

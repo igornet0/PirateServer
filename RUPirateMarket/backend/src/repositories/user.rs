@@ -20,6 +20,10 @@ struct UserRow {
     name: String,
     role_id: i32,
     is_active: bool,
+    is_creator: bool,
+    bio: Option<String>,
+    avatar_url: Option<String>,
+    wallet_address: Option<String>,
     created_at: DateTime<Utc>,
     role_name: String,
 }
@@ -32,6 +36,10 @@ impl From<UserRow> for UserPublic {
             name: row.name,
             role: row.role_name,
             is_active: row.is_active,
+            is_creator: row.is_creator,
+            bio: row.bio,
+            avatar_url: row.avatar_url,
+            wallet_address: row.wallet_address,
             created_at: row.created_at,
         }
     }
@@ -45,7 +53,8 @@ impl UserRepository {
     pub async fn list(&self) -> AppResult<Vec<UserPublic>> {
         let users = sqlx::query_as::<_, UserRow>(
             r#"
-            SELECT u.id, u.email, u.name, u.role_id, u.is_active, u.created_at, r.name as role_name
+            SELECT u.id, u.email, u.name, u.role_id, u.is_active, u.is_creator,
+                   u.bio, u.avatar_url, u.wallet_address, u.created_at, r.name as role_name
             FROM users u
             INNER JOIN roles r ON r.id = u.role_id
             ORDER BY u.created_at DESC
@@ -60,7 +69,8 @@ impl UserRepository {
     pub async fn find_by_id(&self, id: Uuid) -> AppResult<Option<UserPublic>> {
         let row = sqlx::query_as::<_, UserRow>(
             r#"
-            SELECT u.id, u.email, u.name, u.role_id, u.is_active, u.created_at, r.name as role_name
+            SELECT u.id, u.email, u.name, u.role_id, u.is_active, u.is_creator,
+                   u.bio, u.avatar_url, u.wallet_address, u.created_at, r.name as role_name
             FROM users u
             INNER JOIN roles r ON r.id = u.role_id
             WHERE u.id = $1

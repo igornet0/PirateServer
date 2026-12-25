@@ -1,11 +1,13 @@
 //! Build [sing-box](https://sing-box.sagernet.org/) configuration from `grpc_proxy_session` rows.
 //!
-//! **Limits bridge:** outbound is `direct`; DB traffic caps apply to the gRPC `ProxyTunnel` path only.
+//! **Limits bridge:** public ingress traffic/active-time is synced into `grpc_proxy_session` by
+//! `ingress-stats-sync` (Clash API). gRPC `ProxyTunnel` usage is metered in deploy-server directly.
 //! Revoking a session and re-running [`build_singbox_config`] (or `ingress-manager`) removes its inbound.
 
-use deploy_db::GrpcProxySessionRow;
+use deploy_db::{DbStore, GrpcProxySessionRow};
 use serde_json::{json, Value};
 
+pub mod ingress_stats;
 pub mod reality;
 
 pub const SINGBOX_TEMPLATE_VERSION: u32 = 1;
@@ -96,12 +98,62 @@ fn normalize_ingress_inner(typ: &str, inner: Value) -> Value {
     Value::Object(m)
 }
 
+/// sing-box inbound tag for a managed session row (`in-{session_id without hyphens}`).
+#[must_use]
+pub fn ingress_inbound_tag(session_id: &str) -> String {
+    format!("in-{}", session_id.replace('-', ""))
+}
+
+/// Clash API options embedded in sing-box config (for ingress traffic stats sync).
+#[derive(Debug, Clone)]
+pub struct ClashApiOptions {
+    pub listen: String,
+    pub secret: Option<String>,
+}
+
+fn ingress_stats_enabled_from_env() -> bool {
+    std::env::var("INGRESS_STATS_ENABLED")
+        .ok()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+impl ClashApiOptions {
+    pub fn from_env() -> Self {
+        if !ingress_stats_enabled_from_env() {
+            return Self {
+                listen: String::new(),
+                secret: None,
+            };
+        }
+        let listen = std::env::var("INGRESS_CLASH_API_LISTEN")
+            .unwrap_or_else(|_| "127.0.0.1:19090".to_string());
+        let secret = std::env::var("INGRESS_CLASH_API_SECRET")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self { listen, secret }
+    }
+
+    /// Base URL for HTTP Clash API (`http://127.0.0.1:19090`).
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        let listen = self.listen.trim();
+        if listen.starts_with("http://") || listen.starts_with("https://") {
+            listen.trim_end_matches('/').to_string()
+        } else {
+            format!("http://{listen}")
+        }
+    }
+}
+
 /// Options for the generated document (listen address, log level).
 #[derive(Debug, Clone)]
 pub struct SingboxBuildOptions {
     pub listen_address: String,
     pub log_level: String,
     pub tls_cert_dir: String,
+    pub clash_api: ClashApiOptions,
 }
 
 impl Default for SingboxBuildOptions {
@@ -112,6 +164,7 @@ impl Default for SingboxBuildOptions {
             log_level: std::env::var("INGRESS_LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
             tls_cert_dir: std::env::var("INGRESS_TLS_CERT_DIR")
                 .unwrap_or_else(|_| "/etc/sing-box/certs".to_string()),
+            clash_api: ClashApiOptions::from_env(),
         }
     }
 }
@@ -191,7 +244,7 @@ pub fn inbound_from_row(row: &GrpcProxySessionRow, opts: &SingboxBuildOptions) -
     let inner: Value =
         serde_json::from_str(cfg).map_err(|e| format!("ingress_config_json: {e}"))?;
     let inner = normalize_ingress_inner(typ, inner);
-    let tag = format!("in-{}", row.session_id.replace('-', ""));
+    let tag = ingress_inbound_tag(&row.session_id);
     let mut base = serde_json::Map::new();
     base.insert("type".into(), json!(typ));
     base.insert("tag".into(), json!(tag));
@@ -210,11 +263,34 @@ pub fn inbound_from_row(row: &GrpcProxySessionRow, opts: &SingboxBuildOptions) -
     Ok(overlay_inbound(inner, base))
 }
 
+/// Reject config generation when two active ingress sessions share the same TCP port.
+pub fn validate_unique_ingress_tcp_ports(rows: &[GrpcProxySessionRow]) -> Result<(), String> {
+    use std::collections::HashMap;
+    let mut seen: HashMap<i32, (&str, &str)> = HashMap::new();
+    for r in rows {
+        if r.revoked || r.ingress_protocol.is_none() {
+            continue;
+        }
+        let Some(port) = r.ingress_listen_port else {
+            continue;
+        };
+        if let Some((sid, label)) = seen.get(&port) {
+            return Err(format!(
+                "duplicate ingress_listen_port {port}: session {} ({}) conflicts with session {} ({label}); revoke one session or change its port",
+                r.session_id, r.board_label, sid
+            ));
+        }
+        seen.insert(port, (r.session_id.as_str(), r.board_label.as_str()));
+    }
+    Ok(())
+}
+
 /// Full sing-box JSON with `inbounds` for all active ingress sessions, `outbounds` = direct.
 pub fn build_singbox_config(
     rows: &[GrpcProxySessionRow],
     opts: &SingboxBuildOptions,
 ) -> Result<Value, String> {
+    validate_unique_ingress_tcp_ports(rows)?;
     let mut inbounds = Vec::new();
     for r in rows {
         if r.revoked {
@@ -225,23 +301,54 @@ pub fn build_singbox_config(
         }
         inbounds.push(inbound_from_row(r, opts)?);
     }
-    Ok(json!({
-        "log": { "level": opts.log_level },
-        "inbounds": inbounds,
-        "outbounds": [
-            { "type": "direct", "tag": "direct" }
-        ],
-        "route": {
-            "final": "direct"
+    let mut doc = serde_json::Map::new();
+    doc.insert("log".into(), json!({ "level": opts.log_level }));
+    doc.insert("inbounds".into(), json!(inbounds));
+    doc.insert(
+        "outbounds".into(),
+        json!([{ "type": "direct", "tag": "direct" }]),
+    );
+    doc.insert("route".into(), json!({ "final": "direct" }));
+    if !opts.clash_api.listen.trim().is_empty() {
+        let mut clash = serde_json::Map::new();
+        clash.insert(
+            "external_controller".into(),
+            json!(opts.clash_api.listen.trim()),
+        );
+        if let Some(ref secret) = opts.clash_api.secret {
+            clash.insert("secret".into(), json!(secret));
         }
-    }))
+        doc.insert(
+            "experimental".into(),
+            json!({ "clash_api": Value::Object(clash) }),
+        );
+    }
+    Ok(Value::Object(doc))
+}
+
+/// Max sessions loaded into sing-box config (`INGRESS_MAX_SESSIONS`, default 10_000).
+#[must_use]
+pub fn ingress_max_sessions_from_env() -> usize {
+    std::env::var("INGRESS_MAX_SESSIONS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(10_000)
+}
+
+/// Paginated load of active (non-revoked) proxy sessions for ingress config / stats sync.
+pub async fn list_sessions_for_ingress(
+    db: &DbStore,
+) -> Result<Vec<GrpcProxySessionRow>, deploy_db::DbError> {
+    db.list_all_grpc_proxy_sessions_capped(ingress_max_sessions_from_env(), Some(false))
+        .await
 }
 
 pub mod limits_bridge {
-    /// Explains that per-session traffic limits from `grpc_proxy_session` are enforced on the
-    /// deploy-server `ProxyTunnel` path; sing-box ingress uses a `direct` outbound unless extended.
+    /// Per-session limits in `grpc_proxy_session` apply to gRPC `ProxyTunnel` (deploy-server) and
+    /// public sing-box ingress (polled via Clash API → `ingress-stats-sync`).
     pub const DIRECT_OUTBOUND_LIMITS_NOTE: &str =
-        "Pirate DB traffic/active-time limits apply to gRPC tunnel usage. Full ingress (sing-box) uses direct outbound; revoke sessions via control-api to drop inbounds.";
+        "Pirate DB traffic/active-time limits apply to gRPC tunnel and public sing-box ingress (stats sync). Revoke sessions via control-api to drop inbounds.";
 }
 
 #[cfg(test)]
@@ -289,6 +396,7 @@ mod tests {
             listen_address: "0.0.0.0".into(),
             log_level: "info".into(),
             tls_cert_dir: "/etc/sing-box/certs".into(),
+            clash_api: ClashApiOptions::from_env(),
         };
         let inbound = inbound_from_row(&row, &opts).unwrap();
         let tls = inbound.get("tls").unwrap();
@@ -308,6 +416,7 @@ mod tests {
             listen_address: "0.0.0.0".into(),
             log_level: "info".into(),
             tls_cert_dir: "/etc/sing-box/certs".into(),
+            clash_api: ClashApiOptions::from_env(),
         };
         let inbound = inbound_from_row(&row, &opts).unwrap();
         let tls = inbound.get("tls").unwrap();
@@ -315,6 +424,49 @@ mod tests {
         assert!(tls.get("key_path").is_none());
         assert_eq!(tls["reality"]["enabled"], true);
         assert!(tls.get("public_key").is_none());
+    }
+
+    #[test]
+    fn build_config_includes_clash_api() {
+        let row = sample_ingress_row(None);
+        let opts = SingboxBuildOptions {
+            listen_address: "0.0.0.0".into(),
+            log_level: "info".into(),
+            tls_cert_dir: "/etc/sing-box/certs".into(),
+            clash_api: ClashApiOptions {
+                listen: "127.0.0.1:19090".into(),
+                secret: Some("test-secret".into()),
+            },
+        };
+        let doc = build_singbox_config(&[row], &opts).unwrap();
+        let exp = doc.get("experimental").unwrap().get("clash_api").unwrap();
+        assert_eq!(exp["external_controller"], "127.0.0.1:19090");
+        assert_eq!(exp["secret"], "test-secret");
+    }
+
+    #[test]
+    fn ingress_inbound_tag_strips_hyphens() {
+        assert_eq!(
+            ingress_inbound_tag("11111111-2222-3333-4444-555555555555"),
+            "in-11111111222233334444555555555555"
+        );
+    }
+
+    #[test]
+    fn duplicate_ingress_tcp_port_rejected() {
+        let mut row_a = sample_ingress_row(None);
+        row_a.session_id = "sid-a".into();
+        row_a.board_label = "board-a".into();
+        row_a.ingress_listen_port = Some(55162);
+        let mut row_b = sample_ingress_row(None);
+        row_b.session_id = "sid-b".into();
+        row_b.board_label = "board-b".into();
+        row_b.ingress_listen_port = Some(55162);
+        let err = build_singbox_config(&[row_a, row_b], &SingboxBuildOptions::default())
+            .unwrap_err();
+        assert!(err.contains("55162"));
+        assert!(err.contains("sid-a"));
+        assert!(err.contains("sid-b"));
     }
 
     #[test]

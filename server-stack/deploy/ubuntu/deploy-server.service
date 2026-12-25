@@ -12,6 +12,7 @@ Environment=RUST_LOG=info
 ExecStart=/usr/local/bin/deploy-server --root /var/lib/pirate/deploy --bind 127.0.0.1 -p 50052
 Restart=on-failure
 RestartSec=3
+LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target

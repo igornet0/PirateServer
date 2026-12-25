@@ -469,6 +469,10 @@ for _pf in "$PIRATE_LIB_DIR"/*.sh; do
   fi
   install -m 0755 "$_pf" "/usr/local/lib/pirate/$_bn"
 done
+for _pf in "$PIRATE_LIB_DIR"/*.service "$PIRATE_LIB_DIR"/*.timer; do
+  _bn="$(basename "$_pf")"
+  install -m 0644 "$_pf" "/usr/local/lib/pirate/$_bn"
+done
 shopt -u nullglob
 
 if [[ -x /usr/local/lib/pirate/pirate-ensure-file-storage.sh ]]; then
@@ -636,6 +640,13 @@ if [[ -f "$SYSTEMD_SRC/pirate-stack-tun-api.service" ]] && [[ -f /usr/local/bin/
 fi
 if [[ -f "$SYSTEMD_SRC/pirate-sing-box.service" ]] && [[ -f /usr/local/bin/ingress-manager ]]; then
   install -m 0644 "$SYSTEMD_SRC/pirate-sing-box.service" /etc/systemd/system/pirate-sing-box.service
+fi
+if [[ -f /usr/local/bin/ingress-stats-sync ]]; then
+  for u in pirate-ingress-stats.service pirate-ingress-stats.timer; do
+    if [[ -f "$SYSTEMD_SRC/$u" ]]; then
+      install -m 0644 "$SYSTEMD_SRC/$u" "/etc/systemd/system/$u"
+    fi
+  done
 fi
 if [[ -f /usr/local/bin/pirate-host-agent ]] && [[ -f "$SYSTEMD_SRC/pirate-host-agent.service" ]]; then
   install -m 0644 "$SYSTEMD_SRC/pirate-host-agent.service" /etc/systemd/system/pirate-host-agent.service

@@ -66,9 +66,21 @@ chmod 750 /etc/sing-box/certs
 chown root:pirate /etc/sing-box /etc/sing-box/certs 2>/dev/null || true
 
 systemctl daemon-reload
+bash "$DIR/pirate-ingress-capacity-sysctl.sh" || true
 bash "$DIR/pirate-ingress-reload.sh"
 systemctl enable --now pirate-sing-box.service
+if [[ -x /usr/local/lib/pirate/pirate-ingress-firewall.sh ]]; then
+  /usr/local/lib/pirate/pirate-ingress-firewall.sh || true
+fi
+if [[ -x /usr/local/bin/ingress-stats-sync ]]; then
+  bash "$DIR/pirate-install-ingress-stats.sh"
+else
+  echo "install-sing-box-ingress: ingress-stats-sync not in bundle yet — traffic metering after OTA + pirate-install-ingress-stats.sh"
+fi
 
 echo "install-sing-box-ingress: sing-box $(/usr/local/bin/sing-box version 2>/dev/null | head -1 || echo installed)"
+if systemctl is-enabled --quiet pirate-ingress-stats.timer 2>/dev/null; then
+  echo "install-sing-box-ingress: ingress-stats-sync timer enabled (30s poll)"
+fi
 echo "install-sing-box-ingress: open ingress listen ports in firewall (see pirate-ingress-reload output or: ss -tlnp | grep sing-box)"
 echo "install-sing-box-ingress: create VPN session with ingress enabled — config reloads automatically"

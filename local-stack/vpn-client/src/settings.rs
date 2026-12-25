@@ -264,6 +264,12 @@ pub struct BoardConfig {
     /// Resolved IPv4/IPv6 for sing-box direct route when gRPC stays on hostname (catalog stealth).
     #[serde(default)]
     pub grpc_bypass_ip: Option<String>,
+    /// IP(s) for TCP connect when DNS fails or is blocked (bootstrap order).
+    #[serde(default)]
+    pub grpc_connect_ips: Option<Vec<String>>,
+    /// Logical hostname for TLS SNI / HTTP Host when URL uses an IP (bootstrap + gRPC).
+    #[serde(default)]
+    pub grpc_tls_host: Option<String>,
 }
 
 fn default_catalog_rotate() -> Option<bool> {

@@ -256,11 +256,33 @@ pub fn apply_bootstrap_json(
     }
     if let Some(s) = json
         .get("grpc_tls_sni")
+        .or_else(|| json.get("grpc_tls_host"))
         .and_then(|v| v.as_str())
         .map(|s| crate::transport_security::normalize_tls_sni(s))
         .filter(|s| !s.is_empty())
     {
-        board.grpc_tls_sni = Some(s);
+        board.grpc_tls_sni = Some(s.clone());
+        board.grpc_tls_host = Some(s);
+    }
+    if let Some(arr) = json.get("grpc_connect_ips").and_then(|v| v.as_array()) {
+        let ips: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !ips.is_empty() {
+            board.grpc_connect_ips = Some(ips);
+        }
+    }
+    if board.grpc_tls_host.is_none() {
+        if let Some(tb) = board.traffic_base.as_deref() {
+            if let Ok((_, h, _)) = crate::transport_security::scheme_host_port(tb) {
+                if !crate::transport_security::is_ip_literal(&h) {
+                    board.grpc_tls_host = Some(h);
+                }
+            }
+        }
     }
     if let Some(n) = json
         .get("grpc_keep_alive_interval_secs")
@@ -282,28 +304,160 @@ pub async fn load_json_from_file_or_url(
     file: Option<&Path>,
     url: Option<&str>,
 ) -> Result<Value, String> {
+    load_json_with_opts(file, url, &BootstrapFetchOpts::default()).await
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BootstrapFetchOpts {
+    /// TLS SNI / HTTP Host when bootstrap URL uses an IP literal.
+    pub tls_host: Option<String>,
+}
+
+pub async fn load_json_with_opts(
+    file: Option<&Path>,
+    url: Option<&str>,
+    opts: &BootstrapFetchOpts,
+) -> Result<Value, String> {
     if let Some(p) = file {
         let text = std::fs::read_to_string(p).map_err(|e| format!("read file: {e}"))?;
         return serde_json::from_str(&text).map_err(|e| format!("parse JSON: {e}"));
     }
     if let Some(u) = url {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let r = client.get(u).send().await.map_err(|e| e.to_string())?;
-        let status = r.status();
-        let text = r.text().await.map_err(|e| e.to_string())?;
-        if !status.is_success() {
-            return Err(format!("HTTP {status}: {text}"));
-        }
+        let text = fetch_url_body(u, opts.tls_host.as_deref()).await?;
         return serde_json::from_str(&text).map_err(|e| format!("parse JSON: {e}"));
     }
     Err("provide --file PATH or --url URL".to_string())
 }
 
+fn bootstrap_tls_host_override(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::transport_security::normalize_tls_sni)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("PIRATE_GRPC_TLS_HOST")
+                .ok()
+                .map(|s| crate::transport_security::normalize_tls_sni(&s))
+                .filter(|s| !s.is_empty())
+        })
+}
+
+async fn fetch_url_body(url: &str, tls_host: Option<&str>) -> Result<String, String> {
+    let parsed = url::Url::parse(url.trim()).map_err(|e| format!("invalid URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?;
+    let is_ip = crate::transport_security::is_ip_literal(host);
+    let tls_host = if is_ip {
+        bootstrap_tls_host_override(tls_host).ok_or_else(|| {
+            format!(
+                "bootstrap URL uses IP {host}; set --bootstrap-host or PIRATE_GRPC_TLS_HOST for TLS SNI / HTTP Host"
+            )
+        })?
+    } else {
+        String::new()
+    };
+
+    if is_ip {
+        return fetch_http_ip_with_host(&parsed, &tls_host).await;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let r = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let status = r.status();
+    let text = r.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("HTTP {status}: {text}"));
+    }
+    Ok(text)
+}
+
+async fn fetch_http_ip_with_host(parsed: &url::Url, tls_host: &str) -> Result<String, String> {
+    use rustls::pki_types::ServerName;
+    use rustls::{ClientConfig, RootCertStore};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+
+    let host = parsed.host_str().ok_or("URL missing host")?;
+    let scheme = parsed.scheme();
+    let port = parsed.port_or_known_default().unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let path = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    let query = parsed
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let target = format!("{path}{query}");
+
+    let stream = TcpStream::connect(format!("{host}:{port}"))
+        .await
+        .map_err(|e| format!("tcp connect {host}:{port}: {e}"))?;
+
+    let req = format!(
+        "GET {target} HTTP/1.1\r\nHost: {tls_host}\r\nConnection: close\r\nUser-Agent: pirate-vpn-bootstrap\r\nAccept: application/json\r\n\r\n"
+    );
+
+    let response = if scheme == "https" {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let sni = ServerName::try_from(tls_host.to_string())
+            .map_err(|e| format!("invalid TLS host {tls_host}: {e}"))?;
+        let mut tls = connector
+            .connect(sni, stream)
+            .await
+            .map_err(|e| format!("tls handshake to {host} (SNI {tls_host}): {e}"))?;
+        tls.write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("http write: {e}"))?;
+        let mut buf = Vec::new();
+        tls.read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("http read: {e}"))?;
+        String::from_utf8_lossy(&buf).into_owned()
+    } else {
+        let mut stream = stream;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("http write: {e}"))?;
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("http read: {e}"))?;
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let status_line = response.lines().next().unwrap_or("");
+    let (_, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("invalid HTTP response from {host}"))?;
+    if !status_line.contains(" 200 ") && !status_line.contains(" 201 ") {
+        return Err(format!("HTTP {status_line}: {body}"));
+    }
+    Ok(body.to_string())
+}
+
 /// True when `--url` is a short bootstrap link (`https://host/{public_id}`), not a gRPC endpoint.
 pub fn is_bootstrap_launch_url(url: &str) -> bool {
+    is_bootstrap_launch_url_with_host(url, None)
+}
+
+/// Like [`is_bootstrap_launch_url`]; IP hosts are allowed when `tls_host` or `PIRATE_GRPC_TLS_HOST` is set.
+pub fn is_bootstrap_launch_url_with_host(url: &str, tls_host: Option<&str>) -> bool {
     let u = url.trim();
     let Ok(parsed) = url::Url::parse(u) else {
         return false;
@@ -330,8 +484,8 @@ pub fn is_bootstrap_launch_url(url: &str) -> bool {
         }
     }
     if let Some(host) = parsed.host_str() {
-        if host.parse::<std::net::IpAddr>().is_ok() {
-            return false;
+        if crate::transport_security::is_ip_literal(host) {
+            return bootstrap_tls_host_override(tls_host).is_some();
         }
     }
     true
@@ -499,5 +653,18 @@ mod tests {
         assert!(compiled.our_has_rules());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bootstrap_launch_url_allows_ip_with_tls_host() {
+        assert!(!is_bootstrap_launch_url_with_host(
+            "https://94.241.172.100/g4xn5nkpoq",
+            None
+        ));
+        assert!(is_bootstrap_launch_url_with_host(
+            "https://94.241.172.100/g4xn5nkpoq",
+            Some("shop.example.com")
+        ));
+        assert!(!is_bootstrap_launch_url("https://94.241.172.100/g4xn5nkpoq"));
     }
 }

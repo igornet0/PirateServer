@@ -110,6 +110,8 @@ pub(crate) struct ApiState {
     pub(crate) bootstrap_public_host: Option<String>,
     /// Stealth traffic / catalog host (`https://shop.ex.ru`). Env: `DEPLOY_TRAFFIC_PUBLIC_HOST`.
     pub(crate) traffic_public_host: Option<String>,
+    /// Fallback IP(s) for client TCP connect when DNS is blocked. Env: `DEPLOY_GRPC_CONNECT_IPS` (comma-separated).
+    pub(crate) grpc_connect_ips: Option<Vec<String>>,
     /// Path to host env file (`EnvironmentFile` for systemd units), default `/etc/pirate-deploy.env`.
     pub(crate) host_deploy_env_path: PathBuf,
     /// Helper run via `sudo -n` to write host env and schedule restarts (`install.sh` deploys it).
@@ -2831,6 +2833,17 @@ async fn run_serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty());
 
+    let grpc_connect_ips = std::env::var("DEPLOY_GRPC_CONNECT_IPS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty());
+
     let host_databases_enabled = std::env::var("CONTROL_API_HOST_DATABASES")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -2927,6 +2940,7 @@ async fn run_serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         control_api_public_url,
         bootstrap_public_host,
         traffic_public_host,
+        grpc_connect_ips,
         host_deploy_env_path,
         host_deploy_env_write_script,
         control_api_port: args.listen_port,

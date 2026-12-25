@@ -973,6 +973,28 @@ fn write_project_local_env(directory: String, content: String) -> Result<(), Str
 }
 
 #[tauri::command]
+fn read_project_service_commands(
+    directory: String,
+) -> Result<pirate_desktop::ServiceCommandsView, String> {
+    pirate_desktop::read_project_service_commands(PathBuf::from(directory))
+}
+
+#[tauri::command]
+fn save_project_service_commands(
+    directory: String,
+    input: pirate_desktop::SaveServiceCommandsInput,
+) -> Result<(), String> {
+    pirate_desktop::save_project_service_commands(PathBuf::from(directory), input)
+}
+
+#[tauri::command]
+fn preview_generated_run_sh(
+    directory: String,
+) -> Result<pirate_desktop::GeneratedRunShPreview, String> {
+    pirate_desktop::preview_generated_run_sh(PathBuf::from(directory))
+}
+
+#[tauri::command]
 fn control_api_apply_project_nginx(directory: String) -> Result<String, String> {
     pirate_desktop::control_api_apply_project_nginx(&PathBuf::from(directory))
 }
@@ -2777,6 +2799,9 @@ fn main() {
             load_project_network_manifest,
             read_project_local_env,   // read env file path from pirate.toml and return content
             write_project_local_env,  // write content to env file path from pirate.toml
+            read_project_service_commands,
+            save_project_service_commands,
+            preview_generated_run_sh,
             control_api_apply_project_nginx,
             apply_manifest_fix,                  // preflight auto-fix pirate.toml
             projects_preflight,    // projects preflight

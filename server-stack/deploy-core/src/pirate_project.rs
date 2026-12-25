@@ -241,7 +241,7 @@ pub struct UpdateSection {
     /// `merge` | `replace` | empty (auto: merge when a previous release exists).
     #[serde(default)]
     pub strategy: String,
-    /// Relative paths copied from `releases/<prev>/` into the new release before/after unpack.
+    /// Relative paths copied from `releases/<prev>/` into the new release after unpack.
     #[serde(default)]
     pub carry_paths: Vec<String>,
     /// When false, carry does not overwrite paths already present in the new release.

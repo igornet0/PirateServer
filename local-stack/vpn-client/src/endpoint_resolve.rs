@@ -7,70 +7,125 @@ use crate::grpc_transport::{
     is_catalog_grpc_ingress_error, uses_catalog_grpc_path,
 };
 use crate::settings::BoardConfig;
-use crate::transport_security::{allow_plaintext_grpc_host, is_loopback_host, scheme_host_port};
+use crate::transport_security::{
+    allow_plaintext_grpc_host, effective_tls_domain, grpc_connect_ips_from_board, is_ip_literal,
+    is_loopback_host, scheme_host_port,
+};
 use crate::grpc_auth::attach_vpn_auth_metadata;
 use deploy_proto::deploy::StatusRequest;
 use ed25519_dalek::SigningKey;
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::time::timeout;
 use tonic::Request;
 
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WARM_TIMEOUT: Duration = Duration::from_secs(15);
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn is_ip_literal(host: &str) -> bool {
-    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
-    h.parse::<std::net::IpAddr>().is_ok()
+async fn resolve_domain_ips(domain: &str, connect_port: u16, board: &BoardConfig) -> Vec<IpAddr> {
+    let lookup = timeout(
+        DNS_LOOKUP_TIMEOUT,
+        tokio::net::lookup_host(format!("{domain}:{connect_port}")),
+    )
+    .await;
+    if let Ok(Ok(iter)) = lookup {
+        let ips: Vec<IpAddr> = iter.map(|a| a.ip()).collect();
+        if !ips.is_empty() {
+            return ips;
+        }
+    }
+    grpc_connect_ips_from_board(board)
+        .into_iter()
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+fn ip_url(https: bool, ip: &IpAddr, port: u16) -> String {
+    let scheme = if https { "https" } else { "http" };
+    format!("{scheme}://{ip}:{port}")
 }
 
 /// Resolve gRPC hostname to an IP while system DNS still works; preserve TLS SNI.
 ///
-/// Skips loopback and already-literal hosts. Call before TUN/macOS DNS hijack.
+/// Skips loopback. When DNS fails, uses `grpc_connect_ips` / `PIRATE_GRPC_CONNECT_IPS`.
+/// Catalog stealth keeps the domain in the URL and sets `grpc_bypass_ip` for TCP + sing-box.
 pub async fn pin_grpc_endpoint(
     endpoint: &str,
     board: &BoardConfig,
 ) -> Result<(String, BoardConfig), String> {
     let normalized = normalize_endpoint(endpoint);
     let (https, host, port) = scheme_host_port(&normalized)?;
+    let connect_port = port.unwrap_or(if https { 443 } else { 80 });
 
-    if is_loopback_host(&host) || is_ip_literal(&host) {
+    if is_loopback_host(&host) {
         return Ok((normalized, board.clone()));
     }
 
-    let connect_port = port.unwrap_or(if https { 443 } else { 80 });
-    let addrs: Vec<_> = tokio::net::lookup_host(format!("{host}:{connect_port}"))
-        .await
-        .map_err(|e| format!("resolve {host}: {e}"))?
-        .collect();
-    let ip_addr = addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| addrs.first())
-        .ok_or_else(|| format!("no A/AAAA for {host}"))?;
+    let domain = effective_tls_domain(board, &normalized)?;
 
-    // Catalog stealth on :443 needs nginx server_name — keep hostname, not IP, in gRPC URL.
+    if is_ip_literal(&host) {
+        let mut board = board.clone();
+        if domain != host {
+            board.grpc_tls_sni = Some(domain.clone());
+            board.grpc_tls_host = Some(domain.clone());
+        }
+        board.grpc_bypass_ip = Some(host.clone());
+        return Ok((normalized, board));
+    }
+
+    let ips = resolve_domain_ips(&domain, connect_port, board).await;
+    if ips.is_empty() {
+        return Err(format!("no A/AAAA or fallback IP for {domain}"));
+    }
+
+    let chosen_ip = if ips.len() == 1 {
+        ips[0]
+    } else {
+        let mut errors = Vec::new();
+        let mut picked = None;
+        for ip in &ips {
+            let probe_url = ip_url(https, ip, connect_port);
+            let mut probe_board = board.clone();
+            probe_board.grpc_tls_sni = Some(domain.clone());
+            probe_board.grpc_tls_host = Some(domain.clone());
+            probe_board.grpc_bypass_ip = Some(ip.to_string());
+            match probe_grpc_tls_board(&probe_url, &probe_board, DEFAULT_PROBE_TIMEOUT).await {
+                Ok(()) => {
+                    picked = Some(*ip);
+                    break;
+                }
+                Err(e) => errors.push(format!("{ip}: {e}")),
+            }
+        }
+        picked.ok_or_else(|| {
+            format!(
+                "no reachable gRPC IP for {domain}: {}",
+                errors.join("; ")
+            )
+        })?
+    };
+
     if uses_catalog_grpc_path(board) {
         let mut board = board.clone();
         board.url = Some(normalized.clone());
-        board.grpc_tls_sni = Some(host.clone());
-        board.grpc_bypass_ip = Some(ip_addr.ip().to_string());
+        board.grpc_tls_sni = Some(domain.clone());
+        board.grpc_tls_host = Some(domain.clone());
+        board.grpc_bypass_ip = Some(chosen_ip.to_string());
         eprintln!(
-            "pirate-vpn board: catalog stealth keeps hostname {host} (sing-box bypass {})",
-            ip_addr.ip()
+            "pirate-vpn board: catalog stealth keeps hostname {domain} (sing-box bypass {chosen_ip})"
         );
         return Ok((normalized, board));
     }
 
-    let scheme = if https { "https" } else { "http" };
-    let pinned = format!("{scheme}://{}:{}", ip_addr.ip(), connect_port);
-
+    let pinned = ip_url(https, &chosen_ip, connect_port);
     let mut board = board.clone();
     board.url = Some(pinned.clone());
-    board.grpc_tls_sni = Some(host.clone());
+    board.grpc_tls_sni = Some(domain.clone());
+    board.grpc_tls_host = Some(domain.clone());
 
     eprintln!(
-        "pirate-vpn board: gRPC endpoint pinned {host} → {}",
-        ip_addr.ip()
+        "pirate-vpn board: gRPC endpoint pinned {domain} → {chosen_ip}"
     );
     Ok((pinned, board))
 }
@@ -152,10 +207,14 @@ pub fn board_https_candidates(http_url: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-async fn probe_grpc_tls(endpoint: &str, probe_timeout: Duration) -> Result<(), String> {
-    let board = BoardConfig::default();
-    let channel = endpoint_channel(endpoint, &board)?;
-    let mut client = deploy_service_client(channel, endpoint)?;
+async fn probe_grpc_tls_board(
+    endpoint: &str,
+    board: &BoardConfig,
+    probe_timeout: Duration,
+) -> Result<(), String> {
+    let channel = endpoint_channel(endpoint, board)?;
+    let grpc_ep = deploy_service_endpoint(endpoint, board);
+    let mut client = deploy_service_client(channel, &grpc_ep)?;
     let req = Request::new(StatusRequest {
         project_id: String::new(),
     });
@@ -164,6 +223,10 @@ async fn probe_grpc_tls(endpoint: &str, probe_timeout: Duration) -> Result<(), S
         .map_err(|_| format!("timeout probing {endpoint}"))?
         .map_err(|e| format!("{endpoint}: {e}"))?;
     Ok(())
+}
+
+async fn probe_grpc_tls(endpoint: &str, probe_timeout: Duration) -> Result<(), String> {
+    probe_grpc_tls_board(endpoint, &BoardConfig::default(), probe_timeout).await
 }
 
 /// Origin `scheme://host[:port]` without path (catalog stealth URLs keep path elsewhere).
@@ -311,10 +374,9 @@ mod tests {
     }
 
     #[test]
-    fn is_ip_literal_detects_ipv4() {
-        assert!(is_ip_literal("192.168.1.1"));
-        assert!(is_ip_literal("1.1.1.1"));
-        assert!(!is_ip_literal("shop.example.com"));
+    fn ip_url_formats_ipv4() {
+        let ip: IpAddr = "94.241.172.100".parse().unwrap();
+        assert_eq!(ip_url(true, &ip, 443), "https://94.241.172.100:443");
     }
 
     #[tokio::test]
@@ -328,12 +390,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pin_skips_ip_literal() {
-        let board = BoardConfig::default();
-        let (ep, cfg) = pin_grpc_endpoint("https://93.184.216.34:50051", &board)
+    async fn pin_ip_literal_sets_sni_when_tls_host_configured() {
+        let mut board = BoardConfig::default();
+        board.grpc_tls_host = Some("shop.example.com".to_string());
+        let (ep, cfg) = pin_grpc_endpoint("https://94.241.172.100/g4xn5nkpoq", &board)
             .await
             .unwrap();
-        assert_eq!(ep, "https://93.184.216.34:50051");
-        assert!(cfg.grpc_tls_sni.is_none());
+        assert_eq!(ep, "https://94.241.172.100/g4xn5nkpoq");
+        assert_eq!(cfg.grpc_tls_sni.as_deref(), Some("shop.example.com"));
+        assert_eq!(cfg.grpc_bypass_ip.as_deref(), Some("94.241.172.100"));
     }
 }

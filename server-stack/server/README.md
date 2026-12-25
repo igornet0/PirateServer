@@ -62,6 +62,17 @@ export DEPLOY_EGRESS_POLICY_JSON='[
 
 To add egress nodes later: deploy a second `pirate` / wire inbound on another host, add a policy entry with that node's `wire_config_json` — Mac client config unchanged.
 
+### Linux bundle build (macOS + Docker)
+
+After changing `deploy-server` sources, clear stale cross-target artifacts before `make dist-linux` or the Docker build may ship an old binary (no UDP relay, etc.):
+
+```bash
+rm -rf target/x86_64-unknown-linux-gnu/release/deploy-server
+# or: cargo clean -p deploy-server
+make dist-linux ARCH=amd64 UI_BUILD=1
+./scripts/verify-deploy-server-bundle.sh dist/pirate-linux-amd64-*.tar.gz
+```
+
 ## Related docs
 
 - RU: [`docs/ru/server-client/README.md`](../../docs/ru/server-client/README.md)
